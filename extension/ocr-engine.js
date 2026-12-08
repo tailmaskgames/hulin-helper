@@ -236,16 +236,36 @@
 
   // 前處理 → 切行，回傳待辨識的行（命中快取的直接帶文字）
   // toClient(x, y)：裁切圖上的座標 → 網頁座標（點選項用）。點的位置＝行首往右一點、行高中間
-  function prepLines(img, targetWidth, maxLines, toClient) {
+  // 一行裡離得很遠的右邊小塊（選項列最右邊的「說出來／已說出」按鈕）：切開分別辨識。
+  // 黏在一起讀會把按鈕的字接在選項後面（「穿過一排空隔間已說出」），中間空一大段也容易漏字。
+  // 回傳 [左半, 右半]（右半帶 side: true）；不用切就回傳 [原本的]
+  function splitSide(o, b) {
+    const W = o.width, d = o.data, h = b.h;
+    let gapS = -1, gapE = -1, run = 0, runS = 0;
+    for (let x = b.x0; x <= b.x1; x++) {
+      let n = 0;
+      for (let y = b.y0; y <= b.y1 && n < 2; y++) if (d[(y * W + x) * 4] < 128) n++;
+      if (n < 2) { if (!run) runS = x; run++; }
+      else { if (run > gapE - gapS) { gapS = runS; gapE = x; } run = 0; }
+    }
+    if (gapS < 0 || gapE - gapS < 6 * h) return [b];
+    if (b.x1 - gapE > 8 * h || gapS - b.x0 < h) return [b];
+    return [Object.assign({}, b, { x1: gapS - 1 }), Object.assign({}, b, { x0: gapE, side: true })];
+  }
+  // 右邊那一小塊是不是按鈕（不要接回去）：「說出來」「已說出」，或被上下切一半讀成的怪字。
+  // 也包含辨識不出來的一兩個怪字（Tesseract 常把按鈕讀成亂碼）；有數字的（例如機率）和「跟隨多數」留著
+  const isSideButton = t => { const c = String(t || '').replace(/\s/g, ''); if (/\d|多數|跟隨/.test(c)) return false; return c.length <= 3 || (c.length <= 5 && /說|出來|已[說説]/.test(c)); };
+
+  function prepLines(img, targetWidth, maxLines, toClient, split) {
     const o = Pre.toOcrImage(img, { targetWidth });
     const k = img.width / o.width;
     let bands = Pre.segmentLines(o);
     if (maxLines && bands.length > maxLines) bands = bands.slice(-maxLines); // 選項在最下面，保留下半部
-    return bands.map(b => {
+    const mk = (b, withPos) => {
       const bi = Pre.bandImage(o, b);
       const key = bandKey(bi);
       const hit = cacheGet(key);
-      const pos = toClient ? toClient((b.x0 + Math.min(40, (b.x1 - b.x0) / 2)) * k, ((b.y0 + b.y1) / 2) * k) : null;
+      const pos = withPos && toClient ? toClient((b.x0 + Math.min(40, (b.x1 - b.x0) / 2)) * k, ((b.y0 + b.y1) / 2) * k) : null;
       const j = hit ? { h: b.h, key, text: hit.text, conf: hit.conf, cached: true } : { h: b.h, key, img: bi };
       // PaddleOCR 吃原色圖比較準：同一行、同樣留白，從還沒黑白化的裁切圖切（記下範圍，辨識時才切）
       if (!hit) {
@@ -260,7 +280,16 @@
       }
       j.cy0 = Math.floor(b.y0 * k); j.cy1 = Math.ceil(b.y1 * k); // 這一行在裁切圖上的上下範圍
       return j;
-    });
+    };
+    const out = [];
+    for (const b of bands) {
+      const j = mk(b, true);
+      out.push(j);
+      // 最右邊離很遠的一小塊（可能是「說出來／已說出」按鈕）：先單獨辨識它；確定是按鈕，這一行就改用去掉它的版本
+      const parts = split ? splitSide(o, b) : [b];
+      if (parts.length === 2) { j.trim = () => mk(parts[0], true); const sd = mk(parts[1], false); sd.sideOf = j; out.push(sd); }
+    }
+    return out;
   }
 
   function finish(jobs) {
@@ -268,6 +297,7 @@
     let confSum = 0;
     for (const j of jobs) {
       if (cacheable(j)) cacheSet(j.key, { text: j.text, conf: j.conf });
+      if (j.sideOf) continue;      // 右邊的小塊只拿來判斷是不是按鈕，不算一行
       if (j.text) { out.push(j.x != null ? { text: j.text, h: j.h, x: j.x, y: j.y, xl: j.xl, xr: j.xr, yt: j.yt, yb: j.yb } : { text: j.text, h: j.h }); confSum += j.conf; }
     }
     out.conf = out.length ? Math.round(confSum / out.length) : 0;
@@ -464,10 +494,19 @@
 
     await ready(opts);
     const t0 = performance.now();
-    const mainJobs = prepLines(main, 1800, 26, mapper(mainRect));
+    const mainJobs = prepLines(main, 1800, 26, mapper(mainRect), true);
     const headJobs = prepLines(header, Math.max(900, header.width), 3);
     const partyJobs = party ? prepLines(party, Math.max(1000, party.width), 6) : [];
-    const todo = [...mainJobs, ...headJobs, ...partyJobs].filter(j => !j.cached);
+    // 先辨識選項列最右邊的小塊：是按鈕（說出來／已說出）的話，那一行改用去掉按鈕的版本，不然照舊整行讀
+    const sides = mainJobs.filter(j => j.sideOf);
+    if (sides.some(j => !j.cached)) await recognizeJobs(sides.filter(j => !j.cached), opts);
+    for (const sd of sides) {
+      if (!isSideButton(sd.text)) continue;
+      const m = sd.sideOf, t = m.trim();
+      for (const k2 of ['text', 'conf', 'cached', 'img', 'src', 'crect', 'gen']) delete m[k2];
+      Object.assign(m, t);
+    }
+    const todo = [...mainJobs, ...headJobs, ...partyJobs].filter(j => !j.cached && !j.sideOf);
     const workers = await recognizeJobs(todo, opts);
     st.lastOcrThumb = thumb;
     const mainLines = finish(mainJobs);
