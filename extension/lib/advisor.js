@@ -360,6 +360,7 @@
 
     // 層級
     const lvText = scr.levelText || '';
+    res.levelText = lvText;
     for (const lv of KB.levels) if (lv.k.some(k => lvText.includes(k))) { res.level = lv; break; }
     const ex = [...allText.matchAll(/出口進度\s*(\d+)\s*\/\s*(\d+)/g)].pop();
     if (ex) res.exit = { cur: Number(ex[1]), max: Number(ex[2]) };
@@ -658,10 +659,12 @@
       for (const e of R.enemies || []) { const p = tail.lastIndexOf(e.t); if (p >= 0 && (p > bp || (p === bp && e.t.length > best.t.length))) { bp = p; best = e; } }
       if (best) {
         if (!entity) c.enemy = best.t;
-        const w = (best.wr.match(/弱點：([^；]+)/) || [])[1], r = (best.wr.match(/抗性：([^；]+)/) || [])[1];
+        const wr = best.wr || '';
+        const w = (wr.match(/弱點：([^；]+)/) || [])[1], r = (wr.match(/抗性：([^；]+)/) || [])[1];
         c.weak = w ? w.split(/[、，,\s]+/).filter(x => x && !/無/.test(x)) : [];
         c.resist = r ? r.split(/[、，,\s]+/).filter(x => x && !/無/.test(x)) : [];
         if (best.wr && !c.tips.some(t => t.includes(best.wr))) c.tips.push(`⚔ ${best.t}：${best.wr}`);
+        if (best.drop) { c.drop = best.drop; c.tips.push(`🎁 掉落：${best.drop}`); }
       }
       for (const a of R.affixes || []) {
         const p = tail.lastIndexOf(a.t);

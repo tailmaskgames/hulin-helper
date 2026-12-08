@@ -713,6 +713,7 @@
       if (gl && gl.tips) tips.push('📖 ' + gl.tips);
       if (gl && gl.route) tips.push('📖 出口路線：' + gl.route);
       if (tips.length) h += '<ul>' + tips.map(t => `<li>${esc(t)}</li>`).join('') + '</ul>';
+      h += wikiHtml(r);
       h += '</div>';
     }
     if (r.guide && r.guide.event) {
@@ -754,7 +755,7 @@
           if (g.failure) h += `<div class="n bad">　✘ ${esc(g.failure)}</div>`;
           if (g.extra) h += `<div class="n dim">　${esc(g.extra)}</div>`;
         }
-        for (const hit of o.hits) h += `<div class="n ${hitCls(hit)}">${esc(hitText(hit))}</div>`;
+        for (const hit of o.hits) h += `<div class="n ${hitCls(hit)}">${esc(hitText(hit, true))}</div>`;
         h += '</div>';
       });
       h += '</div>';
@@ -786,6 +787,21 @@
     if (c.unknown && c.unknown.length) notes.push(`認不出：${c.unknown.slice(0, 3).join('、')}`);
     notes.push('「划算」＝做出來的比材料值錢。工具不會消耗。');
     return h + `<div class="hint" style="margin-top:6px">${esc(notes.join(' '))}</div>`;
+  }
+
+  // 玩家 wiki 對這一層寫了什麼：開頭的提醒直接顯示，筆記和出口收在下面
+  function wikiHtml(r) {
+    const W = globalThis.HulinWiki;
+    const wk = W && W.ready ? W.level(r.levelText || (r.guide && r.guide.level ? r.guide.level.label : '')) : null;
+    if (!wk) return '';
+    let h = '';
+    for (const a of (wk.advice || []).slice(0, 2)) h += `<div class="n mid">📝 ${esc(a)}</div>`;
+    const notes = (wk.notes || []), nn = notes.filter(n => !n.h).length, ex = wk.exits || [];
+    if (!nn && !ex.length) return h;
+    h += `<details class="fold" data-k="wiki"><summary>wiki：${wk.safety ? esc(wk.safety) + '　' : ''}${nn ? `筆記 ${nn} 條` : ''}${nn && ex.length ? '、' : ''}${ex.length ? `出口 ${ex.length} 個` : ''}</summary>`;
+    for (const n of notes) h += `<div class="n${n.h ? ' dim' : ''}" style="margin-left:${Math.max(0, (n.d || 1) - 1) * 12}px">${n.h ? '' : '・'}${esc(n.t)}</div>`;
+    if (ex.length) h += '<div class="n dim" style="margin-top:4px">出口</div>' + ex.map(x => `<div class="n">→ <b>${esc(W.lvShort(x.to, x.name))}</b>：${esc(x.ways.map(w => w.t).join(' ／ '))}</div>`).join('');
+    return h + `<div class="hint" style="margin-top:4px">來源：Hulin Backrooms RPG Wiki（CC-BY-SA）${wk.dc ? '、官方 Discord 路線大全' : ''}，${esc(wk.edited || '')} 更新。</div></details>`;
   }
 
   // 避開清單命中的警示、目標房間的提示（分析頁最上面）
@@ -845,6 +861,7 @@
     if (gl && gl.tips) tips.push('📖 ' + gl.tips);
     if (gl && gl.route) tips.push('📖 出口路線：' + gl.route);
     if (tips.length && !r.craft) h += `<details class="fold" data-k="tips"><summary>樓層提示 ${tips.length} 條</summary><ul>${tips.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
+    if (!r.craft) h += wikiHtml(r);
     if (r.guide && r.guide.event) h += `<div class="n gd line1">📖 ${esc(r.guide.event.kind)}「${esc(r.guide.event.title.replace(/\{[a-z]+\}/g, '…'))}」</div>`;
     if (r.guide && r.guide.hints.length) for (const x of r.guide.hints) h += `<div class="n line1 ${/戰鬥/.test(x.kind) ? 'bad' : /休息|商店/.test(x.kind) ? 'good' : 'mid'}" title="${esc(x.line)}">🔮 ${esc(x.text)}</div>`;
 
@@ -897,8 +914,8 @@
         }
         if (o.avoid) mk += `<span class="mk bad" title="避開清單：${esc(o.avoid.join('、'))}">🚫</span>`;
         if (o.route) mk += '<span class="mk" title="往目標房間的路上">🎯</span>';
-        const hit = (o.hits || []).filter(x => !x.avoid && !x.route).sort((a, b) => (b.seen ? 9 : Math.abs(b.score)) - (a.seen ? 9 : Math.abs(a.score)))[0];
-        if (hit) mk += `<span class="mk" title="${esc(hitText(hit))}">${hit.seen ? '📝' : hit.learn ? '📈' : hit.dest ? '🚪' : hit.score > 0 ? '✅' : '⚠️'}</span>`;
+        const hit = (o.hits || []).filter(x => !x.avoid && !x.route).sort((a, b) => (b.seen ? 9 : b.wiki ? 8 : Math.abs(b.score)) - (a.seen ? 9 : a.wiki ? 8 : Math.abs(a.score)))[0];
+        if (hit) mk += `<span class="mk" title="${esc(hitText(hit))}">${hit.seen ? '📝' : hit.wiki ? '📘' : hit.learn ? '📈' : hit.dest ? '🚪' : hit.score > 0 ? '✅' : '⚠️'}</span>`;
         let right = '';
         if (c && c.special) right = '<span class="pill p-mid"><i style="width:100%"></i><b>★特殊</b></span>';
         else if (c) right = `<span class="ic" title="${esc(c.stat || '檢定')}">${STAT_IC[c.stat] || '🎲'}</span>${pill(c.p, pct(c.p))}`;
@@ -912,7 +929,7 @@
           if (g.failure) det += `<div class="n bad">✘ ${esc(g.failure)}</div>`;
           if (g.extra) det += `<div class="n dim">${esc(g.extra)}</div>`;
         }
-        for (const ht of o.hits) det += `<div class="n ${hitCls(ht)}">${esc(hitText(ht))}</div>`;
+        for (const ht of o.hits) det += `<div class="n ${hitCls(ht)}">${esc(hitText(ht, true))}</div>`;
         h += `<details class="row${i === r.best ? ' best' : ''}${o.avoid ? ' avoid' : ''}" data-k="o:${kAttr(o.title)}"><summary>${i === r.best ? '<span class="ic">⭐</span>' : '<span class="ic dim">·</span>'}` +
           `<span class="tt" title="${esc(o.title)}">${esc(o.title)}</span>${mk}${right}</summary><div class="why">${det || '<span class="dim">沒有更多資料</span>'}</div></details>`;
       });
@@ -926,7 +943,7 @@
       h += `<details class="fold" data-k="raw"><summary>辨識原文</summary><pre>${esc(j(lastRaw.header))}\n----\n${esc(j(lastRaw.main))}</pre></details>`;
     }
     if (!(globalThis.HulinGuide && globalThis.HulinGuide.ready)) h += `<div class="hint">${guideErr ? `<span class="bad">攻略資料載入失敗：${esc(guideErr)}</span>` : '攻略資料載入中…'}</div>`;
-    h += '<details class="fold hint" data-k="help"><summary>圖示說明</summary>⭐ 推薦　色條＝成功率　📖 攻略（＋／－＝預期好壞）　✅⚠️ 知識庫　📝 你的實戰紀錄　🚫 避開清單　🎯 往目標　📈 習慣學習<br>💪力量 🏃敏捷 🫀體質 👁️感知 📚智力 💬魅力。點任一列看理由。</details>';
+    h += '<details class="fold hint" data-k="help"><summary>圖示說明</summary>⭐ 推薦　色條＝成功率　📖 攻略（＋／－＝預期好壞）　✅⚠️ 知識庫　📘 玩家 wiki／手繪地圖　📝 你的實戰紀錄　🚫 避開清單　🎯 往目標　📈 習慣學習<br>💪力量 🏃敏捷 🫀體質 👁️感知 📚智力 💬魅力。點任一列看理由。</details>';
     return h;
   }
 
@@ -936,7 +953,7 @@
   function clearOverlay() { const ov = $('ov'); if (ov.firstChild) ov.innerHTML = ''; }
   const cut = (t, n) => { t = String(t || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
   // 說明前面的來源：知識庫的寫成 [實戰]；樓層／避開／路線／習慣的說明自己有圖示
-  const hitText = h => (['樓層', '避開', '路線', '習慣', '特殊', ''].includes(h.src || '') ? '' : `[${h.src}] `) + h.note;
+  const hitText = (h, full) => (['樓層', '避開', '路線', '習慣', '特殊', ''].includes(h.src || '') ? '' : `[${h.src}] `) + (full && h.full ? h.full : h.note);
   const hitCls = h => (h.score > 0 ? 'good' : h.score < 0 ? 'bad' : 'mid');
   // 一個選項的標籤：⭐ 🚫 🎯 成功率 ✔成功結果 ✘失敗結果 [來源] 知識庫。文字用短版，不硬切（太長會折成兩行）
   function optTag(o, best, r) {
@@ -957,9 +974,9 @@
     // 知識庫的猜測在攻略已經有確定結果時，分數小的（±0.5）不放
     const rest = (o.hits || []).filter(x => !x.avoid && !x.route && x.src !== '特殊');
     const known = !!(g && (g.success || g.failure));
-    const kb = rest.filter(x => !x.dest && !x.learn && !x.seen && !(known && Math.abs(x.score) < 1)).sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
-    // 你自己的實戰紀錄（選了之後實際發生過的事）一定放，寫在最後面
-    const pick = [rest.find(x => x.dest && x.strong), kb, rest.find(x => x.learn), rest.find(x => x.seen)].filter(Boolean);
+    const kb = rest.filter(x => !x.dest && !x.learn && !x.seen && !x.wiki && !(known && Math.abs(x.score) < 1)).sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
+    // 玩家 wiki 對這個選項寫的（最多兩條）；你自己的實戰紀錄一定放，寫在最後面
+    const pick = [rest.find(x => x.dest && x.strong), ...rest.filter(x => x.wiki).slice(0, 2), kb, rest.find(x => x.learn), rest.find(x => x.seen)].filter(Boolean);
     for (const h of pick) parts.push(sp(hitCls(h), hitText(h)));
     if (!parts.length && !(best && r.options.length > 1)) return '';
     return (best ? '⭐ ' + (parts.length ? '' : '推薦') : '') + parts.join('　');
@@ -2754,7 +2771,7 @@
       if (!resp.ok) throw new Error('讀不到 guide.json.gz（' + resp.status + '）');
       const db = await new Response(resp.body.pipeThrough(new DecompressionStream('gzip'))).json();
       G.load(db);
-      try { if (globalThis.HulinRoute) globalThis.HulinRoute.load(db, G); } catch (e) { console.warn('[後室小幫手] 路線圖', e); }
+      try { if (globalThis.HulinRoute) { globalThis.HulinRoute.load(db, G); linkWikiRoutes(); } } catch (e) { console.warn('[後室小幫手] 路線圖', e); }
       if (lastRaw) lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx());
     } catch (e) { guideErr = String((e && e.message) || e); }
     render();
@@ -2762,6 +2779,27 @@
 
   // 除錯用（content script 在獨立環境，網頁本身看不到）
   globalThis.__hulinDebug = { startObs, checkObs, seen: () => SEEN, obs: () => obs, readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
+
+  // 玩家 wiki 的樓層資料（data/wiki.json）：樓層筆記、出口表；出口也加進路線速查的樓層圖
+  // wiki 的怪物（抗性弱點、出沒樓層、掉落物）併進戰鬥建議用的怪物清單
+  let enemiesMerged = false;
+  function mergeWikiEnemies() {
+    const W = globalThis.HulinWiki, Rf = globalThis.HulinRef;
+    if (enemiesMerged || !W || !W.ready || !Rf || !Array.isArray(Rf.enemies)) return;
+    enemiesMerged = true;
+    try { W.mergeEnemies(Rf.enemies); if (Array.isArray(Rf.affixes)) W.mergeAffixes(Rf.affixes); } catch (e) { console.warn('[後室小幫手] wiki 怪物', e); }
+  }
+  function linkWikiRoutes() {
+    const R = globalThis.HulinRoute, W = globalThis.HulinWiki;
+    if (!R || !R.ready || !W || !W.ready) return;
+    try { const names = {}; for (const e of W.edges()) { const lv = W.level(e.to); if (lv) names[e.to] = lv.name; const lf = W.level(e.from); if (lf) names[e.from] = lf.name; } R.addWiki(W.edges(), names); nextCache.k = ''; } catch (e) { console.warn('[後室小幫手] wiki 路線', e); }
+  }
+  async function loadWiki() {
+    const W = globalThis.HulinWiki;
+    if (!W || W.ready) return;
+    try { W.load(await (await fetch(chrome.runtime.getURL('data/wiki.json'))).json()); linkWikiRoutes(); mergeWikiEnemies(); if (lastRaw) lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); renderTab(); }
+    catch (e) { console.warn('[後室小幫手] wiki.json', e); }
+  }
 
   // 物品／合成資料庫（data/items.json，商店優先度用）
   async function loadItems() {
@@ -2773,7 +2811,7 @@
   // 查詢頁資料（data/ref.json）：戰鬥時用怪物前綴詞條、弱點／抗性
   async function loadRef() {
     if (globalThis.HulinRef) return;
-    try { const r = await (await fetch(chrome.runtime.getURL('data/ref.json'))).json(); globalThis.HulinRef = { affixes: r.affixes, enemies: r.enemies, quests: r.quests || [] }; renderTab(); } catch (e) { console.warn('[後室小幫手] ref.json', e); }
+    try { const r = await (await fetch(chrome.runtime.getURL('data/ref.json'))).json(); globalThis.HulinRef = { affixes: r.affixes, enemies: r.enemies, quests: r.quests || [] }; mergeWikiEnemies(); renderTab(); } catch (e) { console.warn('[後室小幫手] ref.json', e); }
   }
 
   (async () => {
@@ -2782,6 +2820,7 @@
     applyLayout(); setStatus(statusMsg); render(); renderTab();
     startLoop();
     loadGuide();
+    loadWiki();
     loadItems();
     loadRef();
   })();

@@ -10,16 +10,19 @@
   let OUT = {};         // from id → [edge]
   let IN = {};          // to id → [edge]
   let COMMON = [];      // 各層通用事件的邊（from＝'*'）
+  let BY_NUM = {};      // wiki 才有的層：層號 → id
 
   const norm = s => String(s || '').replace(/\s+/g, '').replace(/[·・．]/g, '·').toLowerCase();
   const DANGER_COST = { 极高: 3, 極高: 3, 高: 0.8, 中高: 0.4, 中: 0.1, 中低: 0, 低: 0 };
   // 事件種類：轉層／出口是出口進度滿了就會遇到的，最可靠；其他要剛好遇到
-  const KIND_COST = { 轉層: 0, 出口: 0.3, 探索入口: 0.3, 位移: 1.0, 休息: 0.8, 事件: 1.0, 後續: 1.2, 通用事件: 1.2, 角色事件: 1.5 };
+  const KIND_COST = { wiki: 0.4, 轉層: 0, 出口: 0.3, 探索入口: 0.3, 位移: 1.0, 休息: 0.8, 事件: 1.0, 後續: 1.2, 通用事件: 1.2, 角色事件: 1.5 };
 
   function idOf(label) {
     const t = String(label || '').trim();
     if (!t) return null;
     if (LV[t]) return t;
+    const wm = t.match(/^Level\s*([0-9]+(?:\.[0-9]+)?)\b/i);
+    if (wm && BY_NUM[wm[1]]) return BY_NUM[wm[1]];
     const k = norm(t);
     if (BY_LABEL[k]) return BY_LABEL[k];
     const m = t.match(/Level\s*([0-9]+(?:\s*[.。]\s*[0-9]+)?|[!！]|Fun)/i);
@@ -59,7 +62,7 @@
 
   function load(db, guide) {
     DB = db; G = guide || root.HulinGuide || null;
-    LV = {}; BY_LABEL = {}; OUT = {}; IN = {}; COMMON = [];
+    LV = {}; BY_LABEL = {}; OUT = {}; IN = {}; COMMON = []; BY_NUM = {}; wikiAdded = false;
     for (const [id, v] of Object.entries(db.levels)) {
       const label = String(v[0] || id);
       const m = label.match(/Level\s*([0-9.]+|[!！]|Fun)/i);
@@ -97,6 +100,33 @@
       });
     });
     return { levels: Object.keys(LV).length, edges: Object.values(OUT).reduce((a, l) => a + l.length, 0), common: COMMON.length };
+  }
+  // 把玩家 wiki 的出口表（lib/wiki.js 的 edges()）加進樓層圖：攻略沒有的層會多一個節點
+  // names：{ 層號: 名稱 }。回傳加了幾條
+  let wikiAdded = false;
+  function addWiki(list, names) {
+    if (!DB || wikiAdded) return 0;
+    wikiAdded = true;
+    const ensure = key => {
+      let id = idOf('Level ' + (key === 'fun' ? 'Fun' : key));
+      if (id) return id;
+      id = 'wiki_' + key.replace('.', '_');
+      const name = (names && names[key]) || '';
+      LV[id] = { id, label: `Level ${key}${name ? ' · ' + name : ''}`, num: key, name, danger: '' };
+      BY_LABEL[norm(LV[id].label)] = id;
+      BY_NUM[key] = id;
+      return id;
+    };
+    let n = 0;
+    for (const e of list || []) {
+      const from = ensure(e.from), to = ensure(e.to);
+      if (!from || !to || from === to) continue;
+      const edge = { from, to, w: e.maybe ? 0.5 : 1, pc: 1, ev: -1, oi: n, kind: 'wiki', title: '', opt: e.way, sign: '', req: '', check: '' };
+      (OUT[from] || (OUT[from] = [])).push(edge);
+      (IN[to] || (IN[to] = [])).push(edge);
+      n++;
+    }
+    return n;
   }
   function baseTitle(t) {
     const parts = String(t).split(' · ').filter(p => !/補全|追加|選項|序號|Late|補錄|截圖/.test(p));
@@ -214,7 +244,7 @@
   // 一條邊「怎麼走」的文字
   function describe(e) {
     const opt = String(e.opt).replace(/\{[a-z]+\}/g, '…');
-    const how = e.kind === '探索入口' || (e.kind === '出口' && e.title === e.opt) ? `走路線「${opt}」` : `${e.kind}「${e.title}」選「${opt}」`;
+    const how = e.kind === 'wiki' ? `wiki：${opt}` : e.kind === '探索入口' || (e.kind === '出口' && e.title === e.opt) ? `走路線「${opt}」` : `${e.kind}「${e.title}」選「${opt}」`;
     const bits = [];
     if (e.check) bits.push(e.check + (e.onFail ? '（要失敗才會去）' : ''));
     if (e.req) bits.push('條件：' + e.req.replace(/（可選前提）/, ''));
@@ -222,7 +252,7 @@
     return { how, bits, sign: e.sign || '' };
   }
 
-  const api = { load, route, entrances, exitsOf, findLevels, nextHops, describe, parseDests, idOf, isAvoided, level: id => LV[id] || null, get ready() { return !!DB; } };
+  const api = { load, addWiki, route, entrances, exitsOf, findLevels, nextHops, describe, parseDests, idOf, isAvoided, level: id => LV[id] || null, get ready() { return !!DB; } };
   root.HulinRoute = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

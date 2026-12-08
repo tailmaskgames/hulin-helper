@@ -3,3 +3,4 @@
 ocr-bench/samples/*.jpg
 ocr-bench/samples/*.png
 dist/
+tools/wiki-cache/

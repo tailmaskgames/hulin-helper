@@ -26,7 +26,8 @@
   function adjust(res, settings) {
     if (!res || !Array.isArray(res.options) || ['combat', 'vote', 'continue', 'shop'].includes(res.kind)) return res;
     const G = root.HulinGuide, R = need('HulinRoute', './route.js'), L = need('HulinLearn', './learn.js');
-    const Sn = root.HulinSeen || null;
+    const Sn = root.HulinSeen || null, Wk = root.HulinWiki && root.HulinWiki.ready ? root.HulinWiki : null;
+    const lvLabel = res.levelText || (res.guide && res.guide.level ? res.guide.level.label : '');
     const avoid = (settings.badLevels || []).map(x => String(x).trim()).filter(Boolean);
     // 層號、樓層名稱交給「會去哪一層」比對（advisor 的 destScore 已經扣分）；其他才當關鍵字
     const isLevelName = a => !!(R && R.ready && R.findLevels(a, 1).length);
@@ -44,6 +45,25 @@
       const destText = [g.success, g.failure, g.path && g.path.text, o.title + ' ' + (o.detail || '')].filter(Boolean).join('；');
       const dests = [];
       if (R && R.ready) for (const seg of destText.split(/[；;]/)) { const at = seg.search(/前往|通往|→/); if (at >= 0) for (const d of R.parseDests('前往' + seg.slice(at).replace(/^(前往|通往|→)\s*/, ''))) if (!dests.includes(d.id)) dests.push(d.id); }
+
+      // ⓪ 玩家 wiki（lib/wiki.js）：這個選項是不是 wiki 寫的出口、或筆記裡提到的選項
+      if (Wk) for (const wh of Wk.optionHints(lvLabel, o.title).slice(0, 3)) {
+        if (wh.kind === 'exit' || wh.kind === 'event') {
+          const id = R && R.ready ? R.idOf(wh.to) : null;
+          if (id && dests.includes(id) && wh.kind === 'exit') continue;   // 攻略已經寫了會去這一層，不重複標（手繪地圖有危險度和建議，照樣標）
+          if (id) dests.push(id);
+          const lv = id && R.level(id);
+          const ds = G && G.destScore ? G.destScore('前往 ' + (lv ? lv.label : wh.to), { avoidDecimal: settings.avoidDecimal, badLevels: settings.badLevels }) : null;
+          const why = ds && ds.list[0] && ds.list[0].why.length ? `（${ds.list[0].why.join('、')}）` : '';
+          const sc = (ds ? ds.v : 0) + (wh.kind === 'event' ? wh.score : 0);
+          o.score += sc;
+          if (wh.kind === 'event') o.hits.push({ score: sc, note: wh.brief, full: wh.text, src: '地圖', wiki: true });
+          else o.hits.push({ score: sc, note: wh.brief + why, full: `${wh.text}：${wh.way}`, src: 'wiki', wiki: true });
+        } else {
+          o.score += wh.score;
+          o.hits.push({ score: wh.score, note: wh.brief, full: wh.text, src: 'wiki', wiki: true });
+        }
+      }
 
       // ① 避開清單
       const hitsAvoid = [];
