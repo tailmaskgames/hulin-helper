@@ -304,7 +304,7 @@
     if (Math.abs(adj) < 0.1) return null;
     const top = parts.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))[0];
     const P = C && C.PATTERNS.find(p => p.id === top[0]);
-    return { adj: r2(adj), why: `📈 你常這樣出事：${P ? P.name : top[0]}`, ids: parts.map(x => x[0]) };
+    return { adj: r2(adj), why: `📈 常出事：${P ? P.name : top[0]}`, ids: parts.map(x => x[0]) };
   }
   // 戰鬥中體力低於多少就逃（原本 35%）：常因「不逃」出事就往上調，最多 60%
   const fleeAt = M => r2(0.35 + W(M, 'no_flee') * 0.25);

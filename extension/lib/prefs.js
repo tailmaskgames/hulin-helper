@@ -51,7 +51,7 @@
       const kwHit = words.filter(w => hay.includes(squash(w)));
       if (kwHit.length) {
         o.score -= 2.5;
-        o.hits.unshift({ score: -2.5, note: `🚫 避開清單：${kwHit.map(w => `「${w}」`).join('')}`, src: '避開', avoid: true });
+        o.hits.unshift({ score: -2.5, note: `🚫 避開${kwHit.map(w => `「${w}」`).join('')}`, src: '避開', avoid: true });
       }
       if (kwHit.length || hitsAvoid.length) {
         o.avoid = kwHit.map(w => `「${w}」`).concat(hitsAvoid);
@@ -63,18 +63,18 @@
         const tid = next.target.id;
         if (dests.includes(tid)) {
           o.score += 2.2; o.route = 'target';
-          o.hits.unshift({ score: 2.2, note: `🎯 直接到目標「${next.target.label}」`, src: '路線', route: true });
+          o.hits.unshift({ score: 2.2, note: '🎯 直達目標', src: '路線', route: true });
         } else {
           const hop = dests.find(d => next.levels && next.levels[d]);
           const evTo = g.path && g.path.ev != null && next.evs ? next.evs[g.path.ev] : null;
           if (hop) {
             const lv = R.level(hop), modes = next.levels[hop];
             o.score += 1.4; o.route = 'hop';
-            o.hits.unshift({ score: 1.4, note: `🎯 往目標的路上：先到「${lv ? lv.label : hop}」（${modes.includes('fast') ? '最快' : ''}${modes.length > 1 ? '＋' : ''}${modes.includes('safe') ? '最推薦' : ''}路線）`, src: '路線', route: true });
+            o.hits.unshift({ score: 1.4, note: `🎯 往目標，經 ${lv && G ? G.lvShort(lv.label) : hop}（${modes.includes('fast') ? '最快' : ''}${modes.length > 1 ? '＋' : ''}${modes.includes('safe') ? '最穩' : ''}）`, src: '路線', route: true });
           } else if (evTo) {
             const lv = R.level(evTo);
             o.score += 0.9; o.route = 'event';
-            o.hits.unshift({ score: 0.9, note: `🎯 這條路的事件可以轉去「${lv ? lv.label : evTo}」（往目標的路上）`, src: '路線', route: true });
+            o.hits.unshift({ score: 0.9, note: `🎯 往目標：事件能轉去 ${lv && G ? G.lvShort(lv.label) : evTo}`, src: '路線', route: true });
           }
         }
         if (o.route) res.routeHit.push(i);

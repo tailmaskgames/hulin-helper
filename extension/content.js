@@ -278,9 +278,12 @@
   input[type=checkbox] { accent-color: var(--paper); }
 
   /* 遊戲畫面上的標籤與懸浮窗 */
-  .tag { position: fixed; pointer-events: none; transform: translateY(-50%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    font: 12px/1.4 var(--font); padding: 2px 9px; border-radius: 999px; color: var(--tube);
+  .tag { position: fixed; pointer-events: none; transform: translateY(-50%); overflow: hidden;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; word-break: break-all;
+    font: 12px/1.4 var(--font); padding: 2px 9px; border-radius: 10px; color: var(--tube);
     background: rgba(23,22,15,.92); border: 1px solid var(--seam); box-shadow: 0 2px 8px rgba(0,0,0,.6); }
+  .tag span { white-space: nowrap; } .tag span.long { white-space: normal; }
+  .tag.one { -webkit-line-clamp: 1; }
   .tag.best { border-color: var(--paper); color: #fff3b8; }
   .tag.avoid { border-color: var(--bad); color: #ffd0c5; }
   .tag.goal { border-color: var(--info); color: #d3e8f8; }
@@ -716,7 +719,7 @@
           if (g.failure) h += `<div class="n bad">　✘ ${esc(g.failure)}</div>`;
           if (g.extra) h += `<div class="n dim">　${esc(g.extra)}</div>`;
         }
-        for (const hit of o.hits) h += `<div class="n ${hit.score > 0 ? 'good' : hit.score < 0 ? 'bad' : 'mid'}">${hit.score > 0 ? '✅' : '⚠️'} ${esc(hit.note)} <span class="dim">[${esc(hit.src)}]</span></div>`;
+        for (const hit of o.hits) h += `<div class="n ${hitCls(hit)}">${esc(hitText(hit))}</div>`;
         h += '</div>';
       });
       h += '</div>';
@@ -739,7 +742,7 @@
   function prefBanners(r) {
     let h = '';
     const w = r.avoidWarn || [];
-    if (w.length) h += `<div class="warnbox">🚫 ${w.map(x => `「${esc(cut(x.title, 14))}」${esc(cut(x.why.replace(/「|」/g, ''), 18))}`).join('、')}</div>`;
+    if (w.length) h += `<div class="warnbox">🚫 ${w.map(x => `「${esc(cut(x.title, 14))}」：${esc(x.why.replace(/「|」/g, '').replace(/Level\s*/g, 'L').replace(/\s*·\s*/g, ' '))}`).join('<br>')}</div>`;
     const R = Route(), tg = R && S.routeTarget ? R.level(S.routeTarget) : null;
     if (tg && r.kind !== 'unknown') {
       const hit = (r.routeHit || []).map(i => r.options[i]).filter(Boolean);
@@ -844,7 +847,7 @@
         if (o.avoid) mk += `<span class="mk bad" title="避開清單：${esc(o.avoid.join('、'))}">🚫</span>`;
         if (o.route) mk += '<span class="mk" title="往目標房間的路上">🎯</span>';
         const hit = (o.hits || []).filter(x => !x.avoid && !x.route).sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
-        if (hit) mk += `<span class="mk" title="${esc(hit.note)}">${hit.learn ? '📈' : hit.score > 0 ? '✅' : '⚠️'}</span>`;
+        if (hit) mk += `<span class="mk" title="${esc(hitText(hit))}">${hit.learn ? '📈' : hit.dest ? '🚪' : hit.score > 0 ? '✅' : '⚠️'}</span>`;
         let right = '';
         if (c && c.special) right = '<span class="pill p-mid"><i style="width:100%"></i><b>★特殊</b></span>';
         else if (c) right = `<span class="ic" title="${esc(c.stat || '檢定')}">${STAT_IC[c.stat] || '🎲'}</span>${pill(c.p, pct(c.p))}`;
@@ -858,7 +861,7 @@
           if (g.failure) det += `<div class="n bad">✘ ${esc(g.failure)}</div>`;
           if (g.extra) det += `<div class="n dim">${esc(g.extra)}</div>`;
         }
-        for (const ht of o.hits) det += `<div class="n ${ht.score > 0 ? 'good' : ht.score < 0 ? 'bad' : 'mid'}">${ht.score > 0 ? '✅' : '⚠️'} ${esc(ht.note)}</div>`;
+        for (const ht of o.hits) det += `<div class="n ${hitCls(ht)}">${esc(hitText(ht))}</div>`;
         h += `<details class="row${i === r.best ? ' best' : ''}${o.avoid ? ' avoid' : ''}" data-k="o:${kAttr(o.title)}"><summary>${i === r.best ? '<span class="ic">⭐</span>' : '<span class="ic dim">·</span>'}` +
           `<span class="tt" title="${esc(o.title)}">${esc(o.title)}</span>${mk}${right}</summary><div class="why">${det || '<span class="dim">沒有更多資料</span>'}</div></details>`;
       });
@@ -881,23 +884,31 @@
   // 標籤會被截圖截進去 → 截圖後把標籤那一塊塗成旁邊的底色再辨識（不用每次截圖都藏起來，畫面不會閃）
   function clearOverlay() { const ov = $('ov'); if (ov.firstChild) ov.innerHTML = ''; }
   const cut = (t, n) => { t = String(t || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
+  // 說明前面的來源：知識庫的寫成 [實戰]；樓層／避開／路線／習慣的說明自己有圖示
+  const hitText = h => (['樓層', '避開', '路線', '習慣', '特殊', ''].includes(h.src || '') ? '' : `[${h.src}] `) + h.note;
+  const hitCls = h => (h.score > 0 ? 'good' : h.score < 0 ? 'bad' : 'mid');
+  // 一個選項的標籤：⭐ 🚫 🎯 成功率 ✔成功結果 ✘失敗結果 [來源] 知識庫。文字用短版，不硬切（太長會折成兩行）
   function optTag(o, best, r) {
-    const parts = [];
+    const parts = [], G = globalThis.HulinGuide, bf = t => (G && G.brief ? G.brief(t) : String(t || ''));
+    const sp = (cls, text) => `<span class="${cls}${[...text].length > 26 ? ' long' : ''}">${esc(text)}</span>`;
     const c = o.check;
-    if (o.avoid) parts.push(`<span class="bad">🚫 避開：${esc(cut(o.avoid.join('、').replace(/「|」/g, ''), 14))}</span>`);
-    if (o.route) parts.push(`<span class="gd">🎯 ${o.route === 'target' ? '到目標' : '往目標'}</span>`);
-    if (c && c.special) parts.push('<span class="mid">★特殊選項</span>');
+    for (const h of (o.hits || []).filter(x => x.avoid || x.route)) parts.push(sp(h.avoid ? 'bad' : 'gd', h.note));
+    if (c && c.special) parts.push('<span class="mid">★特殊</span>');
     else if (c) parts.push(`<span class="${pcls(c.p)}">${pct(c.p)}</span>`);
     const g = o.guide;
-    if (g && g.path) parts.push(`<span class="gd">📖 ${esc(cut(g.path.text, 22))}</span>`);
+    if (g && g.path) parts.push(sp('gd', '📖 ' + (g.path.short || g.path.text)));
     else if (g) {
-      if (g.success) parts.push(`<span class="good">✔ ${esc(cut(g.success, 18))}</span>`);
-      if (g.failure) parts.push(`<span class="bad">✘ ${esc(cut(g.failure, 18))}</span>`);
-      if (!g.success && !g.failure && g.extra) parts.push(`<span class="gd">📖 ${esc(cut(g.extra, 22))}</span>`);
-      if (g.ev != null && !parts.length) parts.push(`預期 <span class="${g.ev > 0.3 ? 'good' : g.ev < -0.3 ? 'bad' : 'mid'}">${g.ev > 0 ? '+' : ''}${g.ev.toFixed(1)}</span>`);
+      if (g.success) parts.push(sp('good', '✔ ' + bf(g.success)));
+      if (g.failure) parts.push(sp('bad', '✘ ' + bf(g.failure)));
+      if (!g.success && !g.failure && g.extra) parts.push(sp('gd', bf(g.extra)));
     }
-    const hit = (o.hits || []).filter(x => !x.avoid && !x.route)[0];
-    if (hit && parts.length < 3) parts.push(`<span class="${hit.score > 0 ? 'good' : hit.score < 0 ? 'bad' : 'mid'}">${hit.score > 0 ? '✅' : '⚠️'} ${esc(cut(hit.note, 16))}</span>`);
+    // 其他說明各放最重要的一條：樓層只放要緊的（避開清單、小數點層、危險度極高；一般的「危險度高」在面板裡看）；
+    // 知識庫的猜測在攻略已經有確定結果時，分數小的（±0.5）不放
+    const rest = (o.hits || []).filter(x => !x.avoid && !x.route && x.src !== '特殊');
+    const known = !!(g && (g.success || g.failure));
+    const kb = rest.filter(x => !x.dest && !x.learn && !(known && Math.abs(x.score) < 1)).sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
+    const pick = [rest.find(x => x.dest && x.strong), kb, rest.find(x => x.learn)].filter(Boolean);
+    for (const h of pick) parts.push(sp(hitCls(h), hitText(h)));
     if (!parts.length && !(best && r.options.length > 1)) return '';
     return (best ? '⭐ ' + (parts.length ? '' : '推薦') : '') + parts.join('　');
   }
@@ -921,21 +932,24 @@
         if (!c || !c.box) continue;
         const k = planNames.indexOf(x.name);
         const cls = x.score >= 3 ? 'good' : x.score >= 1 ? 'mid' : 'dim';
-        const why = x.why && x.why.length ? '　<span class="dim">' + esc(cut(x.why[0], 14)) + '</span>' : '';
+        const why = x.why && x.why.length ? '　<span class="dim">' + esc(x.why[0]) + '</span>' : '';
         h += `<div class="tag card${k >= 0 ? ' best' : ''}" style="right:${Math.round(innerWidth - c.box.x1 + 6)}px;top:${Math.round(c.box.y0 + 6)}px;max-width:${Math.round((c.box.x1 - c.box.x0) * 0.62)}px">` +
           `${k >= 0 ? `⭐${k + 1} 推薦　` : ''}<span class="${cls}">優先度 ${x.score}</span>${x.canBuy === false ? '（買不起）' : ''}${why}</div>`;
       }
     } else if (r.options && r.options.length && r.kind !== 'unknown') {
       // 選項列右緣約在畫布寬 63%；標籤接在選項文字後面，太擠就靠右
-      const rowRight = C.x + 0.632 * C.w - 10;
+      const rowRight = C.x + 0.632 * C.w - 10 - 0.075 * C.w;
+      // 選項列很擠（小視窗）時標籤只放一行，不然會蓋到上下的選項
+      const ys = r.options.map(o => o.y).filter(y => y != null).sort((a, b) => a - b);
+      const pitch = ys.length > 1 ? Math.min(...ys.slice(1).map((y, k) => y - ys[k])) : 99;
       r.options.forEach((o, i) => {
         if (o.y == null) return;
         const t = optTag(o, i === r.best, r);
         if (!t) return;
         let left = textEnd(o);
         left = left != null ? left + 18 : rowRight - 320;
-        if (rowRight - left < 110) left = rowRight - 260;
-        h += `<div class="tag${i === r.best ? ' best' : ''}${o.avoid ? ' avoid' : o.route ? ' goal' : ''}" style="left:${Math.round(left)}px;top:${o.y}px;max-width:${Math.round(rowRight - left)}px">${t}</div>`;
+        if (rowRight - left < 200) left = rowRight - 320;
+        h += `<div class="tag${i === r.best ? ' best' : ''}${o.avoid ? ' avoid' : o.route ? ' goal' : ''}${pitch < 46 ? ' one' : ''}" style="left:${Math.round(left)}px;top:${o.y}px;max-width:${Math.round(rowRight - left)}px">${t}</div>`;
       });
     }
     ov.innerHTML = h;

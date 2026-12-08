@@ -413,7 +413,7 @@
         const text = o.title + ' ' + o.detail;
         let chk = parseCheck(text, st2);
         const hits = ruleHits(o.title, rules);
-        if (o.star) hits.push({ score: 0.3, note: '★ 特殊選項：技能或條件解鎖，通常比一般選項有利', src: '推測' });
+        if (o.star) hits.push({ score: 0.3, note: '★ 特殊選項，通常較有利', src: '特殊' });
         let score = hits.reduce((s, h) => s + h.score, 0);
         const go = gm && gm.options[i];
         let guide = null;
@@ -434,7 +434,7 @@
             const dv = (ds ? p * ds.v : 0) + (df ? (1 - p) * df.v : 0);
             score += dv;
             const bads = [].concat(ds ? ds.list : [], df ? df.list : []).filter(x => x.why.length);
-            if (bads.length) hits.push({ score: dv, note: '🚪 會去 ' + bads.map(x => `${x.label}（${x.why.join('、')}）`).join('、'), src: '樓層', dest: true });
+            if (bads.length) hits.push({ score: dv, note: '🚪 ' + [...new Set(bads.map(x => `${G.lvShort(x.label)}（${x.why.join('、')}）`))].join('、'), src: '樓層', dest: true, strong: bads.some(x => x.why.some(w => /避開清單|小數點層|極高|极高/.test(w))) });
           }
         } else if (go && go.path) {
           guide = { path: go.path };
@@ -442,7 +442,7 @@
           if (dp) {
             score += dp.v;
             const bads = dp.list.filter(x => x.why.length);
-            if (bads.length) hits.push({ score: dp.v, note: '🚪 會去 ' + bads.map(x => `${x.label}（${x.why.join('、')}）`).join('、'), src: '樓層', dest: true });
+            if (bads.length) hits.push({ score: dp.v, note: '🚪 ' + [...new Set(bads.map(x => `${G.lvShort(x.label)}（${x.why.join('、')}）`))].join('、'), src: '樓層', dest: true, strong: bads.some(x => x.why.some(w => /避開清單|小數點層|極高|极高/.test(w))) });
           }
           const k = go.path.kind;
           if (/戰鬥/.test(k)) score -= 0.8;
@@ -460,7 +460,7 @@
           if (dr) {
             score += dr.v;
             const bads = dr.list.filter(x => x.why.length);
-            if (bads.length) hits.push({ score: dr.v, note: '🚪 會去 ' + bads.map(x => `${x.label}（${x.why.join('、')}）`).join('、'), src: '樓層', dest: true });
+            if (bads.length) hits.push({ score: dr.v, note: '🚪 ' + [...new Set(bads.map(x => `${G.lvShort(x.label)}（${x.why.join('、')}）`))].join('、'), src: '樓層', dest: true, strong: bads.some(x => x.why.some(w => /避開清單|小數點層|極高|极高/.test(w))) });
           }
         }
         if (chk && chk.special) score += 0.5;

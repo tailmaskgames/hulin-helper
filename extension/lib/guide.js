@@ -260,16 +260,25 @@
     const x = e[7] || {};
     const lvl = (levelInfo(e[0]) || {}).label || (e[0] === 'Common' ? '各層通用' : e[0]);
     if (e[1] === '探索入口') {
-      if (x.to) return { kind: '出口', text: `出口 → ${x.to}`, level: lvl, sim };
+      if (x.to) return { kind: '出口', text: `出口 → ${x.to}`, short: `出口→${lvShort(x.to)}`, level: lvl, sim };
       const cats = (x.cat || []).filter(c => c !== '共用');
       const evs = (x.ev || []).map(j => DB.ev[j][2]);
-      if ((x.cat || []).includes('共用') && !cats.length) return { kind: '共用', text: '共用路線：看不出會遇到什麼（事件、戰鬥、商店、休息都有可能）', level: lvl, sim };
-      return { kind: cats.join('／') || '共用', text: `可能遇到：${cats.join('／') || '不定'}` + (evs.length ? `（${evs.slice(0, 3).join('、')}${evs.length > 3 ? ` 等 ${evs.length} 種` : ''}）` : ''), level: lvl, sim };
+      if ((x.cat || []).includes('共用') && !cats.length) return { kind: '共用', text: '共用路線：看不出會遇到什麼（事件、戰鬥、商店、休息都有可能）', short: '共用路線：事件／戰鬥／商店等', level: lvl, sim };
+      return { kind: cats.join('／') || '共用', text: `可能遇到：${cats.join('／') || '不定'}` + (evs.length ? `（${evs.slice(0, 3).join('、')}${evs.length > 3 ? ` 等 ${evs.length} 種` : ''}）` : ''),
+        short: `可能：${cats.join('／') || '不定'}` + (evs.length === 1 ? `「${baseTitle(evs[0])}」` : evs.length ? `（${evs.length} 種）` : ''), level: lvl, sim };
     }
     const tag = e[1] === '戰鬥' ? '戰鬥' : e[1] === '休息' ? '休息' : e[1] === '商店' ? '商店' : e[1] === '轉層' || e[1] === '出口' ? '換樓層' : '事件';
-    return { kind: tag, text: `通往${tag}「${baseTitle(e[2])}」` + (dup > 1 ? '（同樣的路線文字也可能是別的事件）' : ''), level: lvl, sim, ev };
+    return { kind: tag, text: `通往${tag}「${baseTitle(e[2])}」` + (dup > 1 ? '（同樣的路線文字也可能是別的事件）' : ''), short: `${tag}「${baseTitle(e[2])}」` + (dup > 1 ? '（或別的）' : ''), level: lvl, sim, ev };
   }
 
+  // 「Level 1 · 停車區」→「L1 停車區」
+  const lvShort = t => String(t || '').replace(/Level\s*/gi, 'L').replace(/\s*[·・]\s*/g, ' ').trim();
+  // 攻略的結果文字縮短（遊戲畫面上的標籤用）：「全隊；HP+2；理智+2」→「全隊 HP+2 理智+2」、「前往 Level 1 · 停車區×3 或 …」→「→L1 停車區×3／…」
+  function brief(t) {
+    return String(t || '').replace(/\{[a-z]+\}/g, '…').replace(/前往\s*/g, '→').replace(/Level\s*/gi, 'L').replace(/\s*[·・]\s*/g, ' ')
+      .replace(/出口進度/g, '出口').replace(/；?後續\d+/g, '').replace(/^隨機：\s*/, '隨機 ').replace(/〔([^〔〕]*)〕/g, '$1')
+      .replace(/\s*或\s*/g, '／').replace(/[；;]\s*/g, ' ').replace(/\s+/g, ' ').trim();
+  }
   function describeHint(r) {
     if (r.type === 'sign') {
       const e = DB.ev[r.ev];
@@ -327,16 +336,16 @@
       let v = 0;
       const why = [];
       if (info && DANGER_V[info.danger] != null) { v += DANGER_V[info.danger]; if (DANGER_V[info.danger] < 0) why.push('危險度' + info.danger); }
-      if (o.avoidDecimal !== false && /\./.test(num)) { v -= 0.8; why.push('小數點層（支線，通常比較糟）'); }
+      if (o.avoidDecimal !== false && /\./.test(num)) { v -= 0.8; why.push('小數點層'); }
       else if (/^\d+$/.test(num)) v += 0.3;   // 主線整數層：多走層＝多拿經驗和碎片
-      if (bad.some(b => label.includes(b) || nm.includes(b) || b.replace(/^Level\s*/i, '') === num)) { v -= 1.5; why.push('在避開名單上'); }
+      if (bad.some(b => label.includes(b) || nm.includes(b) || b.replace(/^Level\s*/i, '') === num)) { v -= 1.5; why.push('避開清單'); }
       tot += v * w; ws += w;
       list.push({ label, v, why });
     }
     return ws ? { v: tot / ws, list } : null;
   }
 
-  const api = { load, match, search, value, destScore, guideCheck, bestOption, levelId, levelInfo, enemy, dice, key, get ready() { return !!DB; }, get source() { return DB && DB.source; } };
+  const api = { load, match, search, value, destScore, brief, lvShort, guideCheck, bestOption, levelId, levelInfo, enemy, dice, key, get ready() { return !!DB; }, get source() { return DB && DB.source; } };
   root.HulinGuide = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
