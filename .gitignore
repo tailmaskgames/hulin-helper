@@ -1,0 +1,4 @@
+.DS_Store
+# OCR 實測用的遊戲截圖（有其他玩家的名字和聊天內容）
+ocr-bench/samples/*.jpg
+ocr-bench/samples/*.png

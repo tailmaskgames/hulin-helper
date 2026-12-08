@@ -1,0 +1,2189 @@
+// 遊戲頁上的浮動建議面板
+(function () {
+  'use strict';
+  if (window.__hulinHelper) return;
+  window.__hulinHelper = true;
+
+  const Adv = globalThis.HulinAdvisor;
+  const REG = globalThis.HulinRegions;
+  const STATS = Adv.STATS;
+  // 目前知道的角色屬性（背包讀到的優先，其次是設定裡手動填的）：商店拿來調武器權重
+  function charAttrs() {
+    const L = S.learned || {}, o = {};
+    for (const st of STATS) {
+      const v = st in L ? L[st] : (S.stats[st] !== '' && S.stats[st] != null ? Number(S.stats[st]) : null);
+      if (v != null && !isNaN(v)) o[st] = v;
+    }
+    return Object.keys(o).length >= 3 ? o : null;
+  }
+
+  const DEFAULTS = {
+    visible: true, auto: true, collapsed: false, showRaw: false,
+    charName: '', stats: { 力量: '', 敏捷: '', 體質: '', 感知: '', 智力: '', 魅力: '' },
+    learned: {}, learnedFor: '', customRules: '', mainTop: REG.DEFAULT.main.y0,
+    pos: { right: 12, top: 110 },
+    autoPlay: false, playDelay: 2, autoSheet: true, sheetFor: '', sheet: null,
+    autoBuy: true, inv: null, invAt: 0, invFor: '',
+    // 模式：off＝手動（按「分析」才分析）、hint＝提示（自動分析＋遊戲畫面上標出結果，不幫你點）、auto＝全自動
+    mode: '', overlay: true, autoLoop: true,
+    // 危險暫停：全自動時 HP／理智低於 N%、或畫面 N 秒沒變，就切回「提示」並發桌面通知
+    dangerPause: true, dangerHp: 30, dangerSan: 25, stuckSec: 180, notify: true, barGeom: null,
+    // 自動用道具：全自動時 HP／理智／飢餓／口渴低於 N% 就開背包吃、喝、用（一般選項畫面才做，戰鬥中不做）
+    autoUse: true, useHp: 50, useSan: 50, useFood: 30, useWater: 30, bought: {},
+    avoidDecimal: true, badLevels: ['管道夢境', '恐怖旅館'], autoCraft: true,
+    compact: true,   // 精簡模式：一行一項＋圖示、色條，理由點開才看
+    build: 'solo',   // 流派：solo 單人求生／support 多人輔助／combat 戰鬥（影響購買優先度與升級配點建議）
+    ocrEngine: 'tesseract',   // 文字辨識：tesseract（舊版）／paddle（PaddleOCR，比較準）
+  };
+  let S = JSON.parse(JSON.stringify(DEFAULTS));
+  let busy = false, timer = null, lastRes = null, lastRaw = null, statusMsg = '等待分析…', statusKind = '';
+  let nameCand = null, poolReady = false, engineWarned = false;
+  let pending = null, lastClickSig = null, sheetTried = '', playMsg = '';
+  let nameMiss = 0, lastClickAt = 0, clickRetried = false, lastFreshAt = 0;
+  let quickPrev = null, quickDirty = true, quickMoving = 0, hiddenAt = 0, sheetFailAt = 0, sheetTries = 0, sheetAutoAts = [];
+  // 商店：第幾次逛（進商店 +1）、這次逛完了沒、背包讀過沒、上一次點的購買、點了沒反應的商品
+  let equipPending = false, lastInvDebug = null, lastGear = null, gearLog = [], gearOpen = false;
+  // 開局裝備：這次建角色挑了幾輪（OCR 偶爾漏按，最多補一輪）、已經挑到的東西（第二輪不要重複挑）
+  let gearRounds = 0, gearHave = {};
+  let inShop = false, shopVisit = 0, shopFinished = -1, invVisit = -1, lastBuy = null, shopFails = {}, boughtLog = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // 血量／理智（隊伍卡的條，0～1）、危險暫停的狀態
+  let vitals = null, dangerN = 0, dangerAck = null, lastProgressAt = Date.now(), lastMainSig = '';
+  // 掛機紀錄：每一局一筆（存在 chrome.storage.local 的 hulinRuns，最多 30 局）
+  let runs = [], curRun = null, runSaveT = null;
+  // 這場戰鬥已經放過的技能（「每戰一次」用）：離開戰鬥（回到一般選項／商店）就清掉
+  let skillUse = {}, skillMenuOpens = 0, skillMenuShut = false;
+  const advCtx = () => Object.assign({}, S, { vitals, usedSkills: skillUse, skillMenuShut, prevKind: lastRes && lastRes.kind });
+
+  // ---------- 儲存 ----------
+  function save() { chrome.storage.local.set({ hulinSettings: S }); }
+  async function load() {
+    const o = await chrome.storage.local.get('hulinSettings');
+    if (o.hulinSettings) S = Object.assign({}, DEFAULTS, o.hulinSettings, { stats: Object.assign({}, DEFAULTS.stats, o.hulinSettings.stats) });
+    // 舊版預設六項都是 0，其實是「沒填」
+    if (STATS.every(k => S.stats[k] === 0)) S.stats = Object.assign({}, DEFAULTS.stats);
+    if (S.charName && !S.learnedFor) S.learnedFor = S.charName;
+    if (!['off', 'hint', 'auto'].includes(S.mode)) S.mode = S.autoPlay ? 'auto' : S.auto ? 'hint' : 'off';
+    applyModeFlags();
+    globalThis.HulinOcr.setEngine(S.ocrEngine);
+    try { const r = await chrome.storage.local.get('hulinRuns'); runs = Array.isArray(r.hulinRuns) ? r.hulinRuns : []; } catch (e) { runs = []; }
+    curRun = runs.length && !runs[runs.length - 1].end ? runs[runs.length - 1] : null;
+    // 上次沒正常結束、又已經超過 30 分鐘沒動靜（關掉分頁之類）：算中斷
+    if (curRun) { const lt = curRun.ev.length ? curRun.ev[curRun.ev.length - 1].t : curRun.start; if (Date.now() - lt > 1800000) { curRun.end = lt; curRun.reason = '中斷'; curRun = null; chrome.storage.local.set({ hulinRuns: runs }); } }
+  }
+  function applyModeFlags() { S.auto = S.mode !== 'off'; S.autoPlay = S.mode === 'auto'; }
+
+  // ---------- UI ----------
+  const host = document.createElement('div');
+  host.id = 'hulin-helper-host';
+  host.style.cssText = 'position:fixed;z-index:2147483647;top:0;left:0;width:0;height:0;';
+  const shadow = host.attachShadow({ mode: 'open' });
+  // 遊戲（Unity）會攔鍵盤（例如 B 開背包），面板裡打字時不讓按鍵傳到遊戲
+  for (const t of ['keydown', 'keyup', 'keypress']) {
+    host.addEventListener(t, e => e.stopPropagation());
+    window.addEventListener(t, e => { if (e.composedPath().includes(host)) e.stopImmediatePropagation(); }, true);
+  }
+  let needGrant = false;
+
+  shadow.innerHTML = `
+<style>
+  :host { all: initial; }
+  .panel { position: fixed; width: 360px; max-height: 70vh; display: flex; flex-direction: column;
+    background: rgba(24, 20, 12, 0.94); color: #eadfc4; border: 1px solid #8a7432; border-radius: 10px;
+    box-shadow: 0 6px 24px rgba(0,0,0,.55); font: 13px/1.5 "Microsoft JhengHei","Noto Sans TC",sans-serif; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; padding: 6px 8px; cursor: move; user-select: none;
+    background: #3b3214; border-radius: 10px 10px 0 0; border-bottom: 1px solid #6b5a22; }
+  .bar b { flex: 1; min-width: 0; color: #f3d36b; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar button { white-space: nowrap; padding: 2px 6px; }
+  .bar .brk { flex-basis: 100%; height: 0; }
+  .bar .row2 { display: flex; gap: 6px; align-items: center; width: 100%; }
+  .bar .row2 .modes { flex: 1; } .bar .row2 .modes button { flex: 1; }
+  button { font: inherit; color: #eadfc4; background: #574a1d; border: 1px solid #8a7432; border-radius: 6px;
+    padding: 2px 8px; cursor: pointer; }
+  button:hover { background: #6d5c24; }
+  button.on { background: #3f6b2a; border-color: #6fae4a; }
+  .body { overflow-y: auto; padding: 8px 10px; }
+  .status { font-size: 12px; color: #b9ab86; margin-bottom: 6px; }
+  .status.err { color: #ff9b85; }
+  .sec { margin: 8px 0; }
+  .sec h4 { margin: 0 0 4px; font-size: 13px; color: #f3d36b; }
+  .sum { background: #2f3b1c; border: 1px solid #5d7a32; border-radius: 6px; padding: 6px 8px; font-weight: bold; }
+  .opt { border: 1px solid #4a3f1c; border-radius: 6px; padding: 5px 7px; margin: 4px 0; background: #221d10; }
+  .opt.best { border-color: #e0b93c; background: #3a3112; }
+  .opt .t { font-weight: bold; }
+  .opt .c { font-size: 12px; margin-top: 2px; }
+  .n { font-size: 12px; margin-top: 2px; }
+  .gd { color: #b9d3ff; }
+  .good { color: #9fe07a; } .bad { color: #ff9b85; } .mid { color: #f3d36b; } .dim { color: #a3977a; }
+  .p-hi { color: #9fe07a; font-weight: bold; } .p-mid { color: #f3d36b; font-weight: bold; } .p-lo { color: #ff9b85; font-weight: bold; }
+  ul { margin: 0; padding-left: 18px; } li { margin: 1px 0; }
+  .prog { height: 6px; background: #3a3220; border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  .prog i { display: block; height: 100%; background: #e0b93c; }
+  pre { white-space: pre-wrap; font-size: 11px; color: #c9bd9c; background: #15120a; padding: 6px; border-radius: 6px; max-height: 200px; overflow: auto; }
+  .set label { display: block; margin: 6px 0 2px; color: #f3d36b; }
+  .set input[type=text], .set textarea { width: 100%; box-sizing: border-box; background: #15120a; color: #eadfc4;
+    border: 1px solid #6b5a22; border-radius: 5px; padding: 3px 5px; font: inherit; }
+  .set textarea { height: 80px; font-size: 12px; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 8px; }
+  .stats span { display: flex; align-items: center; gap: 4px; }
+  .stats input { width: 42px; background: #15120a; color: #eadfc4; border: 1px solid #6b5a22; border-radius: 5px; padding: 2px 4px; font: inherit; }
+  .hint { font-size: 11px; color: #a3977a; }
+  .hidden { display: none !important; }
+  /* 精簡模式 */
+  .hud { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 4px; font-size: 12px; }
+  .hud .fl { flex: 1 1 100%; color: #f3d36b; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vb { display: inline-flex; align-items: center; gap: 3px; }
+  .mb { display: inline-block; width: 46px; height: 7px; background: #3a3220; border-radius: 4px; overflow: hidden; }
+  .mb i { display: block; height: 100%; }
+  .badge { font-size: 11px; border-radius: 4px; padding: 0 4px; margin-left: 4px; border: 1px solid currentColor; font-weight: normal; }
+  details.row { border: 1px solid #4a3f1c; border-radius: 6px; margin: 3px 0; background: #221d10; }
+  details.row.best { border-color: #e0b93c; background: #3a3112; }
+  details.row > summary { display: flex; align-items: center; gap: 5px; padding: 3px 6px; cursor: pointer; list-style: none; }
+  details.row > summary::-webkit-details-marker { display: none; }
+  details.row[open] > summary { border-bottom: 1px dashed #4a3f1c; }
+  details.row .why { padding: 3px 7px 5px; font-size: 12px; }
+  .ic { width: 18px; text-align: center; flex: none; }
+  .tt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sp { font-size: 11px; color: #a3977a; flex: none; }
+  .mk { font-size: 11px; flex: none; }
+  .pill { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 46px; height: 17px;
+    border-radius: 9px; background: #3a3220; overflow: hidden; font-size: 11px; }
+  .pill i { position: absolute; left: 0; top: 0; bottom: 0; }
+  .pill b { position: relative; color: #fff; text-shadow: 0 0 2px #000, 0 0 2px #000; }
+  .pill.p-hi i, .mb i.p-hi { background: #3f7a2a; } .pill.p-mid i, .mb i.p-mid { background: #8a6d1a; } .pill.p-lo i, .mb i.p-lo { background: #8a3326; }
+  .pill.p-hi, .pill.p-mid, .pill.p-lo { font-weight: normal; }
+  details.fold > summary { cursor: pointer; font-size: 12px; color: #c9bd9c; }
+  .line1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .modes { display: flex; } .modes button { border-radius: 0; margin-left: -1px; padding: 2px 6px; }
+  .modes button:first-child { border-radius: 6px 0 0 6px; } .modes button:last-child { border-radius: 0 6px 6px 0; }
+  .tag { position: fixed; pointer-events: none; transform: translateY(-50%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font: 12px/1.4 "Microsoft JhengHei","Noto Sans TC",sans-serif; padding: 2px 8px; border-radius: 5px; color: #eadfc4;
+    background: rgba(16,13,6,.9); border: 1px solid #6b5a22; box-shadow: 0 1px 5px rgba(0,0,0,.6); }
+  .tag.best { border-color: #e0b93c; background: rgba(58,49,18,.95); color: #ffe9a0; }
+  .tag.card { transform: none; }
+  .playmsg { background: #1f3346; border: 1px solid #4b7aa3; border-radius: 6px; padding: 5px 8px; margin-bottom: 6px; color: #cfe6ff; }
+</style>
+<div id="ov"></div>
+<div class="panel">
+  <div class="bar" id="bar">
+    <b>後室小幫手</b>
+    <button id="ref" title="查詢：委託攻略、結局速查、怪物前綴詞條、弱點抗性、合成配方（開新分頁）">📚</button>
+    <button id="cmp" title="切換精簡／詳細顯示">≡</button>
+    <button id="cfg" title="設定">⚙</button>
+    <button id="min" title="收合">—</button>
+    <span class="brk"></span>
+    <span class="row2">
+      <button id="go" title="立即分析一次（Alt+Q）">🔍 分析</button>
+      <span class="modes">
+        <button id="mHint" title="提示：畫面一變就分析，在遊戲畫面的選項旁、商品上標出可能的結果與推薦（不會幫你點）">💡 提示</button>
+        <button id="mAuto" title="全自動：自動選所有選項、在商店買東西、吃喝、合成，一局結束自動開下一局（倒數幾秒，可以隨時切回提示）">🤖 全自動</button>
+      </span>
+    </span>
+  </div>
+  <div class="body" id="body">
+    <div class="status" id="status"></div>
+    <div class="playmsg hidden" id="playmsg"></div>
+    <div class="hidden" id="syncBox" style="margin-bottom:6px"><button id="syncBtn" style="width:100%" title="會按 B 開背包，讀角色屬性和身上的東西，讀完再關">📋 需要同步角色資訊（點一下開背包讀取）</button></div>
+    <div id="out"></div>
+    <div class="set hidden" id="set">
+      <label style="margin-top:0"><input type="checkbox" id="offOn"> ⏻ 關閉小幫手分析（只在按「🔍 分析」或 Alt+Q 時才分析）</label>
+      <label>角色名稱（會從右上角隊伍卡的「（你）」自動偵測）</label>
+      <input type="text" id="charName" placeholder="自動偵測中…">
+      <label>屬性加值（選填；空白＝讓它從擲骰紀錄自己學）</label>
+      <div class="stats" id="stats"></div>
+      <div class="hint" id="learnedTxt"></div>
+      <label>自訂規則（一行一條：關鍵字1,關鍵字2 | 分數 | 說明）</label>
+      <textarea id="rules" placeholder="施工中 | -1 | 上次進去被困住&#10;販賣機,商店 | 1 | 可以補給"></textarea>
+      <div style="margin-top:6px;display:flex;gap:6px;align-items:center">
+        <button id="readSheet">📋 讀取角色屬性</button><span class="hint">（會自動按 B 開背包、讀完再關）</span>
+      </div>
+      <label><input type="checkbox" id="autoSheet"> 缺角色屬性時同步（全自動：自動開背包讀；提示：顯示「需要同步」按鈕）</label>
+      <label><input type="checkbox" id="compactOn"> ≡ 精簡模式（一行一項、圖示＋色條，點一下展開理由）</label>
+      <label><input type="checkbox" id="overlayOn"> 在遊戲畫面上標出選項結果與推薦商品（提示／全自動模式）</label>
+      <label>流派（影響商店優先度、開局裝備與升級配點順序）：
+        <select id="build"><option value="solo">單人求生（敏捷→感知→智力…）</option><option value="support">多人輔助（魅力→感知→智力…）</option><option value="combat">戰鬥（力量→敏捷→體質…）</option></select></label>
+      <label>文字辨識引擎：
+        <select id="ocrEngine"><option value="tesseract">Tesseract（舊版）</option><option value="paddle">PaddleOCR（新版，比較準；第一次載入多等幾秒）</option></select></label>
+      <label><input type="checkbox" id="autoBuy"> 🤖 全自動時也在商店自動購買（依背包狀態排優先度）</label>
+      <label><input type="checkbox" id="autoLoop"> 🤖 全自動時一局結束自動「回到大廳」→「準備好了」→「開始冒險」</label>
+      <label><input type="checkbox" id="dangerPause"> ⏸ 全自動時遇到危險就暫停（切回「提示」）：</label>
+      <div class="hint" style="margin-left:18px">HP ≤ <input type="number" id="dangerHp" min="0" max="90" style="width:42px">%　理智 ≤ <input type="number" id="dangerSan" min="0" max="90" style="width:42px">%　畫面 <input type="number" id="stuckSec" min="30" max="1800" step="30" style="width:52px"> 秒沒變</div>
+      <label><input type="checkbox" id="autoUse"> 🍞 全自動時自動吃喝、用道具（開背包按「吃／喝／使用」）：</label>
+      <div class="hint" style="margin-left:18px">HP ≤ <input type="number" id="useHp" min="0" max="95" style="width:42px">%　理智 ≤ <input type="number" id="useSan" min="0" max="95" style="width:42px">%　飢餓 ≤ <input type="number" id="useFood" min="0" max="95" style="width:42px">%　口渴 ≤ <input type="number" id="useWater" min="0" max="95" style="width:42px">%</div>
+      <label><input type="checkbox" id="autoCraft"> 🛠 全自動時自動合成划算的配方（例如破布→繩子／繃帶）</label>
+      <label><input type="checkbox" id="avoidDecimal"> 🚪 避開小數點層（Level 0.01 這類支線）</label>
+      <div class="hint" style="margin-left:18px">避開的層級（逗號分隔，名稱或層號）：<input type="text" id="badLevels" style="width:170px"></div>
+      <label><input type="checkbox" id="notifyOn"> 🔔 暫停或一局結束時發桌面通知</label>
+      <div style="margin-top:6px;display:flex;gap:6px;align-items:center">
+        <button id="showRuns">📜 掛機紀錄</button><span class="hint" id="runsTxt"></span>
+      </div>
+      <div id="runsBox" class="hidden"></div>
+      <div style="margin-top:6px;display:flex;gap:6px;align-items:center">
+        <button id="readInv">🎒 讀取背包</button><span class="hint" id="invTxt"></span>
+      </div>
+      <label>自動點選前倒數：<input type="number" id="playDelay" min="0" max="10" step="0.5" style="width:50px"> 秒</label>
+      <label>OCR 範圍上緣：<span id="topVal"></span>（看不到選項時調小）</label>
+      <input type="range" id="top" min="0.15" max="0.75" step="0.01" style="width:100%">
+      <label><input type="checkbox" id="raw"> 顯示 OCR 原文（除錯用）</label>
+      <div style="margin-top:6px;display:flex;gap:6px">
+        <button id="saveCfg">儲存</button><button id="clrLearn">清除學到的加值</button>
+      </div>
+    </div>
+  </div>
+</div>`;
+
+  const $ = id => shadow.getElementById(id);
+  const panel = shadow.querySelector('.panel');
+
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+  function pcls(p) { return p >= 0.7 ? 'p-hi' : p >= 0.4 ? 'p-mid' : 'p-lo'; }
+  function pct(p) { return Math.round(p * 100) + '%'; }
+
+  function applyLayout() {
+    host.classList.toggle('hidden', !S.visible);
+    host.style.display = S.visible ? '' : 'none';
+    panel.style.right = S.pos.right + 'px';
+    panel.style.top = S.pos.top + 'px';
+    $('body').classList.toggle('hidden', S.collapsed);
+    $('min').textContent = S.collapsed ? '＋' : '—';
+    $('mHint').classList.toggle('on', S.mode === 'hint');
+    $('mAuto').classList.toggle('on', S.mode === 'auto');
+    $('cmp').classList.toggle('on', S.compact !== false);
+    $('offOn').checked = S.mode === 'off';
+  }
+
+  function showPlay(msg) {
+    playMsg = msg || '';
+    const el = $('playmsg');
+    el.textContent = playMsg;
+    el.classList.toggle('hidden', !playMsg);
+  }
+
+  function setSync(show) { $('syncBox').classList.toggle('hidden', !show); }
+
+  function setStatus(msg, kind) { statusMsg = msg; statusKind = kind || ''; const el = $('status'); el.textContent = msg; el.className = 'status' + (kind === 'err' ? ' err' : ''); }
+
+  function checkHtml(c) {
+    if (!c) return '';
+    if (c.special) return `<div class="c mid">★ 特殊選項：${esc(c.stat)} ${esc(c.req)}（符合條件才出現，通常值得一試）</div>`;
+    const label = c.stat === '命中' ? '命中' : `${esc(c.stat || '檢定')} ${c.mod >= 0 ? '+' : ''}${c.mod}`;
+    return `<div class="c">${label} 對難度 ${c.dc} → <span class="${pcls(c.p)}">${pct(c.p)}</span>` +
+      (c.p > 0 && c.p < 1 ? `（d20 擲 ${c.need} 以上）` : c.p >= 1 ? '（必定成功）' : '（不可能成功）') +
+      (c.source ? ` <span class="dim">[${esc(c.source)}]</span>` : '') + '</div>';
+  }
+
+  // 目前知道的加值：自動學到的優先，其次是手動填的
+  function statsHtml() {
+    const L = S.learned || {};
+    const parts = [];
+    for (const st of [...STATS, '攻擊']) {
+      const v = st in L ? L[st] : (st !== '攻擊' && S.stats[st] !== '' && S.stats[st] != null ? Number(S.stats[st]) : null);
+      if (v == null) continue;
+      parts.push(`${st} ${v >= 0 ? '+' : ''}${v}${st in L ? '' : '*'}`);
+    }
+    const who = S.charName ? esc(S.charName) : '（還沒認出角色）';
+    const src = S.sheet && S.sheetFor === S.charName ? '（已讀到角色屬性）' : '';
+    const H = globalThis.HulinShop, B = H && H.BUILDS && H.BUILDS[S.build || 'solo'];
+    const up = levelUpPending && B ? `<div class="n good">⬆ 升級有屬性點可以配：建議加「${esc(H.nextStatPoint(S.sheet, S.build))}」（${esc(B.name)}：${esc(B.stats.join('→'))}）</div>` : '';
+    const vc = v => v == null ? '?' : `<span class="${v <= 0.3 ? 'bad' : v <= 0.6 ? 'mid' : 'good'}">${Math.round(v * 100)}%</span>`;
+    const vit = vitals && (vitals.hp != null || vitals.san != null) ? `<div class="n">❤ HP ${vc(vitals.hp)}　🧠 理智 ${vc(vitals.san)}${vitals.food != null ? `　🍞 ${vc(vitals.food)}` : ''}${vitals.water != null ? `　💧 ${vc(vitals.water)}` : ''}</div>` : '';
+    return up + vit + `<div class="n dim">👤 ${who}：${parts.length ? esc(parts.join('、')) : '還沒有擲骰紀錄，加值先當 +0'}${parts.some(p => p.endsWith('*')) ? '（* 手動填的）' : ''}${src}</div>`;
+  }
+
+  function render() {
+    const out = $('out');
+    const r = lastRes;
+    if (!r) { out.innerHTML = '<div class="dim">按「分析」或 Alt+Q 開始。第一次使用請先按一下工具列上的擴充功能圖示（授權截圖）。</div>'; return; }
+    if (S.compact !== false) {
+      // 重畫時保留使用者點開的項目；精簡版畫壞了就退回詳細版
+      let ch = null;
+      try { ch = compactHtml(r); } catch (e) { console.warn('[後室小幫手] 精簡模式出錯，改用詳細模式', e); }
+      if (ch != null) {
+        const open = new Set([...out.querySelectorAll('details[open]')].map(d => d.dataset.k));
+        out.innerHTML = ch;
+        out.querySelectorAll('details').forEach(d => { if (open.has(d.dataset.k)) d.open = true; });
+        renderOverlay();
+        return;
+      }
+    }
+    let h = '';
+    if (r.summary) h += `<div class="sum">💡 ${esc(r.summary)}</div>`;
+    h += statsHtml();
+
+    const gl = r.guide && r.guide.level;
+    if (r.level || r.exit || gl) {
+      h += '<div class="sec"><h4>📍 ' + esc(gl ? gl.label : r.level ? r.level.name : '目前樓層') + (gl && gl.danger ? `　<span class="${/高/.test(gl.danger) ? 'bad' : /中/.test(gl.danger) ? 'mid' : 'good'}">危險度 ${esc(gl.danger)}</span>` : '') + '</h4>';
+      if (r.exit) h += `<div class="dim">出口進度 ${r.exit.cur}/${r.exit.max}</div><div class="prog"><i style="width:${Math.min(100, r.exit.cur / r.exit.max * 100)}%"></i></div>`;
+      const tips = (r.level ? r.level.tips.slice() : []);
+      if (gl && gl.tips) tips.push('📖 ' + gl.tips);
+      if (gl && gl.route) tips.push('📖 出口路線：' + gl.route);
+      if (tips.length) h += '<ul>' + tips.map(t => `<li>${esc(t)}</li>`).join('') + '</ul>';
+      h += '</div>';
+    }
+    if (r.guide && r.guide.event) {
+      const e = r.guide.event;
+      h += `<div class="n gd">📖 攻略認出：${esc(e.kind)}「${esc(e.title.replace(/\{[a-z]+\}/g, '…'))}」<span class="dim">（${esc(e.levelLabel === 'Common' ? '各層通用' : e.levelLabel)}）</span></div>`;
+    }
+    if (r.guide && r.guide.hints.length) {
+      h += '<div class="sec"><h4>🔮 提示句</h4><ul>' + r.guide.hints.map(x => `<li><span class="${/戰鬥/.test(x.kind) ? 'bad' : /休息|商店/.test(x.kind) ? 'good' : 'mid'}">${esc(x.text)}</span><div class="dim">${esc(x.line)}</div></li>`).join('') + '</ul></div>';
+    }
+
+    if (r.combat) {
+      const c = r.combat;
+      h += `<div class="sec"><h4>⚔️ 戰鬥${c.enemy ? '：' + esc(c.enemy) : ''}</h4>`;
+      if (c.tips.length) h += '<ul>' + c.tips.map(t => `<li>${esc(t)}</li>`).join('') + '</ul>';
+      for (const w of c.warn) h += `<div class="n bad">⚠️ ${esc(w)}</div>`;
+      if (c.steps) h += c.steps.map(t => `<div class="n">${esc(t)}</div>`).join('');
+      h += '</div>';
+    }
+
+    if (r.shop) h += shopHtml(r.shop);
+    if (lastGear && !r.shop && !r.level) {
+      h += `<div class="sec"><h4>🎒 開局裝備（${lastGear.left}/${lastGear.total} 點）</h4>`;
+      h += `<div class="n">${lastGear.picks.length ? '挑：' + esc(lastGear.picks.map(p => p.item).join('、')) : '沒有值得挑的'}</div>`;
+      h += '<ul>' + lastGear.items.slice(0, 12).map(x => `<li>${esc(x.item || x.name)}　<span class="${x.score >= 3 ? 'good' : x.score >= 1 ? 'mid' : 'dim'}">${x.score}</span> <span class="dim">${esc((x.why || []).join('；'))}</span></li>`).join('') + '</ul></div>';
+    }
+    if (r.options.length && !r.shop) {
+      const title = r.kind === 'vote' ? '🗳️ 誰來做檢定' : r.kind === 'combat' ? '🎯 行動' : '🎯 選項分析';
+      h += `<div class="sec"><h4>${title}</h4>`;
+      r.options.forEach((o, i) => {
+        h += `<div class="opt${i === r.best ? ' best' : ''}"><div class="t">${i === r.best ? '⭐ ' : ''}${esc(o.title)}</div>`;
+        if (o.detail && !o.check) h += `<div class="c dim">${esc(o.detail)}</div>`;
+        h += checkHtml(o.check);
+        const g = o.guide;
+        if (g && g.path) h += `<div class="n gd">📖 ${esc(g.path.text)}${g.next ? `<span class="dim">（到了以後最好的選擇「${esc(g.next.text.replace(/\{[a-z]+\}/g, '…'))}」預期 ${g.next.ev > 0 ? '+' : ''}${g.next.ev.toFixed(1)}）</span>` : ''}</div>`;
+        else if (g) {
+          h += `<div class="n gd">📖 ${g.check ? esc(g.check) : '免檢定'}${g.req ? '｜' + esc(g.req) : ''}${g.ev != null ? `｜預期 <span class="${g.ev > 0.3 ? 'good' : g.ev < -0.3 ? 'bad' : 'mid'}">${g.ev > 0 ? '+' : ''}${g.ev.toFixed(1)}</span>` : ''}</div>`;
+          if (g.success) h += `<div class="n good">　✔ ${esc(g.success)}</div>`;
+          if (g.failure) h += `<div class="n bad">　✘ ${esc(g.failure)}</div>`;
+          if (g.extra) h += `<div class="n dim">　${esc(g.extra)}</div>`;
+        }
+        for (const hit of o.hits) h += `<div class="n ${hit.score > 0 ? 'good' : hit.score < 0 ? 'bad' : 'mid'}">${hit.score > 0 ? '✅' : '⚠️'} ${esc(hit.note)} <span class="dim">[${esc(hit.src)}]</span></div>`;
+        h += '</div>';
+      });
+      h += '</div>';
+    } else if (r.kind === 'unknown') {
+      h += '<div class="sec dim">看不到選項框（可能是過場、選單，或視窗比例不同）。可以在 ⚙ 把「OCR 範圍上緣」調小。</div>';
+    }
+
+    if (r.notes.length) h += '<div class="sec"><h4>📜 劇情提醒</h4><ul>' + r.notes.map(n => `<li>${esc(n)}</li>`).join('') + '</ul></div>';
+    if (S.showRaw && lastRaw) {
+      const j = a => Array.isArray(a) ? a.map(l => (l.h ? `[${l.h}] ` : '') + l.text).join('\n') : String(a || '');
+      h += `<div class="sec"><h4>🔍 OCR 原文</h4><pre>${esc(j(lastRaw.header))}\n----\n${esc(j(lastRaw.main))}</pre></div>`;
+    }
+    h += '<div class="hint">成功率＝d20＋加值 ≥ 難度（未計入大成功／大失敗）。📖＝本機攻略資料庫（玩家整理的非官方速查，資料 2026-11-09，遊戲更新後可能不準）；「預期」是成功／失敗結果按成功率加權的粗估分數。' +
+      (globalThis.HulinGuide && globalThis.HulinGuide.ready ? '' : (guideErr ? `<span class="bad">攻略資料庫載入失敗：${esc(guideErr)}</span>` : '攻略資料庫載入中…')) + '</div>';
+    out.innerHTML = h;
+    renderOverlay();
+  }
+
+  // ---------- 精簡模式 ----------
+  const STAT_IC = { 力量: '💪', 敏捷: '🏃', 體質: '🫀', 感知: '👁️', 智力: '📚', 魅力: '💬', 命中: '🎯' };
+  const SLOT_IC = { 1: '🔧', 2: '🎯', 3: '🗡️', 4: '🪖', 5: '🧥', 6: '👟', 7: '💍', 8: '🎒', 9: '🧤', 10: '🧣', 11: '👝' };
+  function itemIcon(id, name) {
+    const H = globalThis.HulinShop;
+    const x = H && H.ready && (id ? H.item(id) : (H.findItem(name) && H.item(H.findItem(name).id)));
+    if (!x) return '📦';
+    if (x.slot === 0) return x.heal ? '🩹' : x.calm ? '🍵' : x.food ? '🍞' : x.water ? '💧' : x.cures ? '💊' : '🧪';
+    return SLOT_IC[x.slot] || '📦';
+  }
+  const kAttr = s => esc(String(s).slice(0, 40));
+  function pill(p, txt) {
+    const c = pcls(p);
+    return `<span class="pill ${c}"><i style="width:${Math.round(Math.max(0, Math.min(1, p)) * 100)}%"></i><b>${txt}</b></span>`;
+  }
+  function vitalHtml(ic, v, label) {
+    if (v == null) return `<span class="vb" title="${label}">${ic} ?</span>`;
+    const c = v <= 0.3 ? 'p-lo' : v <= 0.6 ? 'p-mid' : 'p-hi';
+    return `<span class="vb" title="${label} ${Math.round(v * 100)}%">${ic}<span class="mb"><i class="${c}" style="width:${Math.round(v * 100)}%"></i></span>${Math.round(v * 100)}%</span>`;
+  }
+  function compactHtml(r) {
+    let h = '';
+    // 第一列：樓層＋危險度；第二列：HP、理智、出口進度、角色
+    const gl = r.guide && r.guide.level;
+    const floor = gl ? gl.label : r.level ? r.level.name : '';
+    const L = S.learned || {};
+    const statTip = STATS.map(st => { const v = st in L ? L[st] : (S.stats[st] !== '' && S.stats[st] != null ? Number(S.stats[st]) : null); return v == null ? null : `${st} ${v >= 0 ? '+' : ''}${v}`; }).filter(Boolean).join('、') || '還沒有加值資料';
+    h += '<div class="hud">';
+    if (floor) h += `<span class="fl">📍 ${esc(floor)}${gl && gl.danger ? `<span class="badge ${/高/.test(gl.danger) ? 'bad' : /中/.test(gl.danger) ? 'mid' : 'good'}">${esc(gl.danger)}</span>` : ''}</span>`;
+    if (vitals) h += vitalHtml('❤', vitals.hp, 'HP') + vitalHtml('🧠', vitals.san, '理智') +
+      (vitals.food != null ? vitalHtml('🍞', vitals.food, '飢餓（飽足度，約略）') : '') + (vitals.water != null ? vitalHtml('💧', vitals.water, '口渴（約略）') : '');
+    if (r.exit) h += `<span class="vb" title="出口進度">🚪<span class="mb"><i class="p-mid" style="width:${Math.min(100, r.exit.cur / r.exit.max * 100)}%"></i></span>${r.exit.cur}/${r.exit.max}</span>`;
+    h += `<span class="vb dim" title="${esc(statTip)}">👤 ${esc(S.charName || '?')}</span>`;
+    h += '</div>';
+    const H = globalThis.HulinShop, B = H && H.BUILDS && H.BUILDS[S.build || 'solo'];
+    if (levelUpPending && B) h += `<div class="sum">⬆ 升級：加「${esc(H.nextStatPoint(S.sheet, S.build))}」</div>`;
+    if (r.summary) h += `<div class="sum line1" title="${esc(r.summary)}">💡 ${esc(r.summary)}</div>`;
+    const tips = (r.level ? r.level.tips.slice() : []);
+    if (gl && gl.tips) tips.push('📖 ' + gl.tips);
+    if (gl && gl.route) tips.push('📖 出口路線：' + gl.route);
+    if (tips.length) h += `<details class="fold" data-k="tips"><summary>📍 樓層提示 ${tips.length} 條</summary><ul>${tips.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
+    if (r.guide && r.guide.event) h += `<div class="n gd line1">📖 ${esc(r.guide.event.kind)}「${esc(r.guide.event.title.replace(/\{[a-z]+\}/g, '…'))}」</div>`;
+    if (r.guide && r.guide.hints.length) for (const x of r.guide.hints) h += `<div class="n line1 ${/戰鬥/.test(x.kind) ? 'bad' : /休息|商店/.test(x.kind) ? 'good' : 'mid'}" title="${esc(x.line)}">🔮 ${esc(x.text)}</div>`;
+
+    if (r.combat) {
+      const c = r.combat;
+      h += `<div class="sec"><h4>⚔️ ${esc(c.enemy || '戰鬥')}</h4>`;
+      for (const w of c.warn) h += `<div class="n bad">⚠️ ${esc(w)}</div>`;
+      if (c.steps) h += c.steps.map(t => `<div class="n line1" title="${esc(t)}">${esc(t)}</div>`).join('');
+      if (c.tips.length) h += `<details class="fold" data-k="ctips"><summary>對策 ${c.tips.length} 條</summary><ul>${c.tips.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
+      h += '</div>';
+    }
+
+    if (r.shop) {
+      const sh = r.shop, planIds = sh.plan.map(p => p.name);
+      h += `<div class="sec"><h4>🛒 ${esc(sh.title || '商店')}　<span class="dim">🪙 ${sh.coins != null ? sh.coins : '?'}${sh.cap ? `　🎒 ${sh.used}/${sh.cap}` : ''}</span></h4>`;
+      if (!sh.invKnown) h += '<div class="n dim">🎒 還沒讀到背包</div>';
+      if (sh.note) h += `<div class="n bad">${esc(sh.note)}</div>`;
+      for (const x of sh.ranked) {
+        const k = planIds.indexOf(x.name);
+        h += `<details class="row${k >= 0 ? ' best' : ''}" data-k="s:${kAttr(x.name)}"><summary><span class="ic">${itemIcon(x.id, x.item || x.name)}</span>` +
+          `<span class="tt">${k >= 0 ? `⭐${k + 1} ` : ''}${esc(x.item || x.name)}</span><span class="sp">${x.price != null ? x.price + '🪙' : ''}${x.canBuy === false ? '✖' : ''}</span>` +
+          `${pill(x.score / 8, x.score)}</summary><div class="why dim">${esc((x.why || []).join('；') || '—')}</div></details>`;
+      }
+      h += `<div class="n">${sh.plan.length ? '🛍 ' + esc(sh.plan.map(p => p.item).join(' → ')) : '🛍 沒有值得買的'}</div>`;
+      if (boughtLog.length) h += `<div class="n good">✔ 已買：${esc(boughtLog.join('、'))}</div>`;
+      h += '</div>';
+    }
+    if (lastGear && !r.shop && !r.level) {
+      h += `<div class="sec"><h4>🎒 開局裝備 <span class="dim">${lastGear.left}/${lastGear.total} 點</span></h4>`;
+      const pk = lastGear.picks.map(p => p.item);
+      for (const x of lastGear.items.slice(0, 12)) {
+        const k = pk.indexOf(x.item);
+        h += `<details class="row${k >= 0 ? ' best' : ''}" data-k="g:${kAttr(x.item || x.name)}"><summary><span class="ic">${itemIcon(x.id, x.item || x.name)}</span><span class="tt">${k >= 0 ? '⭐ ' : ''}${esc(x.item || x.name)}</span>${pill(x.score / 8, x.score)}</summary><div class="why dim">${esc((x.why || []).join('；') || '—')}</div></details>`;
+      }
+      h += '</div>';
+    }
+
+    if (r.options.length && !r.shop) {
+      const title = r.kind === 'vote' ? '🗳️ 誰來做檢定' : r.kind === 'combat' ? '🎯 行動' : '🎯 選項';
+      h += `<div class="sec"><h4>${title}</h4>`;
+      r.options.forEach((o, i) => {
+        const c = o.check, g = o.guide;
+        // 一行：⭐ 標題　屬性圖示　攻略結果小記號　成功率色條
+        let mk = '';
+        if (g && g.path) mk += '<span class="mk gd" title="攻略有去向">📖➜</span>';
+        else if (g) {
+          if (g.ev != null) mk += `<span class="mk ${g.ev > 0.3 ? 'good' : g.ev < -0.3 ? 'bad' : 'mid'}" title="攻略預期分數">📖${g.ev > 0 ? '+' : ''}${g.ev.toFixed(1)}</span>`;
+          else if (g.success || g.failure) mk += '<span class="mk gd">📖</span>';
+        }
+        const hit = (o.hits || []).slice().sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
+        if (hit) mk += `<span class="mk" title="${esc(hit.note)}">${hit.score > 0 ? '✅' : '⚠️'}</span>`;
+        let right = '';
+        if (c && c.special) right = '<span class="pill p-mid"><i style="width:100%"></i><b>★特殊</b></span>';
+        else if (c) right = `<span class="ic" title="${esc(c.stat || '檢定')}">${STAT_IC[c.stat] || '🎲'}</span>${pill(c.p, pct(c.p))}`;
+        let det = '';
+        if (o.detail && !c) det += `<div class="dim">${esc(o.detail)}</div>`;
+        det += checkHtml(c);
+        if (g && g.path) det += `<div class="n gd">📖 ${esc(g.path.text)}${g.next ? `<span class="dim">（到了以後最好的選擇「${esc(g.next.text.replace(/\{[a-z]+\}/g, '…'))}」）</span>` : ''}</div>`;
+        else if (g) {
+          if (g.check || g.req) det += `<div class="n gd">📖 ${g.check ? esc(g.check) : '免檢定'}${g.req ? '｜' + esc(g.req) : ''}</div>`;
+          if (g.success) det += `<div class="n good">✔ ${esc(g.success)}</div>`;
+          if (g.failure) det += `<div class="n bad">✘ ${esc(g.failure)}</div>`;
+          if (g.extra) det += `<div class="n dim">${esc(g.extra)}</div>`;
+        }
+        for (const ht of o.hits) det += `<div class="n ${ht.score > 0 ? 'good' : ht.score < 0 ? 'bad' : 'mid'}">${ht.score > 0 ? '✅' : '⚠️'} ${esc(ht.note)}</div>`;
+        h += `<details class="row${i === r.best ? ' best' : ''}" data-k="o:${kAttr(o.title)}"><summary>${i === r.best ? '<span class="ic">⭐</span>' : '<span class="ic dim">·</span>'}` +
+          `<span class="tt" title="${esc(o.title)}">${esc(o.title)}</span>${mk}${right}</summary><div class="why">${det || '<span class="dim">沒有更多資料</span>'}</div></details>`;
+      });
+      h += '</div>';
+    } else if (r.kind === 'unknown') {
+      h += '<div class="n dim">👀 看不到選項（過場、選單？）</div>';
+    }
+    if (r.notes.length) h += `<details class="fold" data-k="notes"><summary>📜 劇情提醒 ${r.notes.length} 條</summary><ul>${r.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></details>`;
+    if (S.showRaw && lastRaw) {
+      const j = a => Array.isArray(a) ? a.map(l => l.text).join('\n') : String(a || '');
+      h += `<details class="fold" data-k="raw"><summary>🔍 OCR 原文</summary><pre>${esc(j(lastRaw.header))}\n----\n${esc(j(lastRaw.main))}</pre></details>`;
+    }
+    if (!(globalThis.HulinGuide && globalThis.HulinGuide.ready)) h += `<div class="hint">${guideErr ? `<span class="bad">攻略資料庫載入失敗：${esc(guideErr)}</span>` : '攻略資料庫載入中…'}</div>`;
+    h += '<details class="fold hint" data-k="help"><summary>ℹ️ 圖示說明</summary>⭐ 推薦　色條＝成功率（綠穩、黃賭、紅別選）　💪🏃🫀👁️📚💬＝力量／敏捷／體質／感知／智力／魅力檢定　📖＝攻略資料（＋／－是預期好壞）　✅⚠️＝實戰知識庫　🚪 出口進度。點任一行展開理由；按標題列的 ≡ 切回詳細模式。</details>';
+    return h;
+  }
+
+  // ---------- 遊戲畫面上的標籤（提示）----------
+  // 選項：標在選項文字後面（同一列裡）；商品：標在卡片右上角。
+  // 標籤會被截圖截進去 → 截圖後把標籤那一塊塗成旁邊的底色再辨識（不用每次截圖都藏起來，畫面不會閃）
+  function clearOverlay() { const ov = $('ov'); if (ov.firstChild) ov.innerHTML = ''; }
+  const cut = (t, n) => { t = String(t || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
+  function optTag(o, best, r) {
+    const parts = [];
+    const c = o.check;
+    if (c && c.special) parts.push('<span class="mid">★特殊選項</span>');
+    else if (c) parts.push(`<span class="${pcls(c.p)}">${pct(c.p)}</span>`);
+    const g = o.guide;
+    if (g && g.path) parts.push(`<span class="gd">📖 ${esc(cut(g.path.text, 22))}</span>`);
+    else if (g) {
+      if (g.success) parts.push(`<span class="good">✔ ${esc(cut(g.success, 18))}</span>`);
+      if (g.failure) parts.push(`<span class="bad">✘ ${esc(cut(g.failure, 18))}</span>`);
+      if (!g.success && !g.failure && g.extra) parts.push(`<span class="gd">📖 ${esc(cut(g.extra, 22))}</span>`);
+      if (g.ev != null && !parts.length) parts.push(`預期 <span class="${g.ev > 0.3 ? 'good' : g.ev < -0.3 ? 'bad' : 'mid'}">${g.ev > 0 ? '+' : ''}${g.ev.toFixed(1)}</span>`);
+    }
+    const hit = (o.hits || [])[0];
+    if (hit && parts.length < 3) parts.push(`<span class="${hit.score > 0 ? 'good' : hit.score < 0 ? 'bad' : 'mid'}">${hit.score > 0 ? '✅' : '⚠️'} ${esc(cut(hit.note, 16))}</span>`);
+    if (!parts.length && !(best && r.options.length > 1)) return '';
+    return (best ? '⭐ ' + (parts.length ? '' : '推薦') : '') + parts.join('　');
+  }
+  // 選項文字的右端：OCR 行的右緣常被背景雜訊顆粒拉長 → 用「字數×字寬（≈行高）」估，取兩者較小的
+  function textEnd(o) {
+    if (o.xl == null) return o.xr != null ? o.xr : null;
+    const cw = o.yb != null ? (o.yb - o.yt) * 1.05 : 18;
+    const n = [...String(o.title || '')].reduce((a, ch) => a + (/\s/.test(ch) ? 0.4 : /[!-~]/.test(ch) ? 0.55 : 1), 0);
+    return Math.min(o.xr != null ? o.xr : Infinity, o.xl + n * cw);
+  }
+  function renderOverlay() {
+    const ov = $('ov');
+    const r = lastRes;
+    if (S.mode === 'off' || S.overlay === false || !r) { clearOverlay(); return; }
+    const C = layout().canvas;
+    let h = '';
+    if (r.shop && r.shop.cards && r.shop.cards.length) {
+      const sh = r.shop, planNames = sh.plan.map(p => p.name);
+      for (const x of sh.ranked) {
+        const c = x.card || sh.cards.find(k => k.name === x.name);
+        if (!c || !c.box) continue;
+        const k = planNames.indexOf(x.name);
+        const cls = x.score >= 3 ? 'good' : x.score >= 1 ? 'mid' : 'dim';
+        const why = x.why && x.why.length ? '　<span class="dim">' + esc(cut(x.why[0], 14)) + '</span>' : '';
+        h += `<div class="tag card${k >= 0 ? ' best' : ''}" style="right:${Math.round(innerWidth - c.box.x1 + 6)}px;top:${Math.round(c.box.y0 + 6)}px;max-width:${Math.round((c.box.x1 - c.box.x0) * 0.62)}px">` +
+          `${k >= 0 ? `⭐${k + 1} 推薦　` : ''}<span class="${cls}">優先度 ${x.score}</span>${x.canBuy === false ? '（買不起）' : ''}${why}</div>`;
+      }
+    } else if (r.options && r.options.length && r.kind !== 'unknown') {
+      // 選項列右緣約在畫布寬 63%；標籤接在選項文字後面，太擠就靠右
+      const rowRight = C.x + 0.632 * C.w - 10;
+      r.options.forEach((o, i) => {
+        if (o.y == null) return;
+        const t = optTag(o, i === r.best, r);
+        if (!t) return;
+        let left = textEnd(o);
+        left = left != null ? left + 18 : rowRight - 320;
+        if (rowRight - left < 110) left = rowRight - 260;
+        h += `<div class="tag${i === r.best ? ' best' : ''}" style="left:${Math.round(left)}px;top:${o.y}px;max-width:${Math.round(rowRight - left)}px">${t}</div>`;
+      });
+    }
+    ov.innerHTML = h;
+  }
+  // 截圖裡的標籤塗掉：每個標籤的範圍（含陰影）填上它左邊一點的底色
+  async function maskOverlay(bmp) {
+    const ov = $('ov');
+    if (!ov.firstChild) return bmp;
+    const k = bmp.width / innerWidth;
+    const c = new OffscreenCanvas(bmp.width, bmp.height);
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(bmp, 0, 0);
+    for (const t of ov.children) {
+      const r = t.getBoundingClientRect();
+      if (!r.width) continue;
+      const x0 = Math.max(0, Math.floor((r.left - 6) * k)), y0 = Math.max(0, Math.floor((r.top - 4) * k));
+      const x1 = Math.min(bmp.width, Math.ceil((r.right + 6) * k)), y1 = Math.min(bmp.height, Math.ceil((r.bottom + 7) * k));
+      const sx = Math.max(0, x0 - Math.round(6 * k)), sy = Math.max(0, Math.min(bmp.height - 1, Math.round((y0 + y1) / 2)));
+      const px = g.getImageData(sx, sy, Math.max(1, Math.round(4 * k)), 1).data;
+      let R = 0, G = 0, B = 0, n = 0;
+      for (let i = 0; i < px.length; i += 4) { R += px[i]; G += px[i + 1]; B += px[i + 2]; n++; }
+      g.fillStyle = `rgb(${Math.round(R / n)},${Math.round(G / n)},${Math.round(B / n)})`;
+      g.fillRect(x0, y0, x1 - x0, y1 - y0);
+    }
+    bmp.close();
+    return createImageBitmap(c);
+  }
+  // 你自己點了遊戲畫面（或 🤖 點了）→ 畫面要變了，先把舊標籤拿掉
+  window.addEventListener('pointerdown', e => { if (!e.composedPath().includes(host)) clearOverlay(); }, true);
+
+  // 🛒 商店：每樣商品的優先度與理由；⭐＝依背包狀態建議買的（依序）
+  function shopHtml(sh) {
+    let h = `<div class="sec"><h4>🛒 ${esc(sh.title || '商店')}　<span class="dim">硬幣 ${sh.coins != null ? sh.coins : '?'}${sh.cap ? `、背包 ${sh.used}/${sh.cap} 格` : ''}</span></h4>`;
+    h += `<div class="n dim">🎒 ${sh.invKnown ? esc(invText(S.inv)) : '還沒讀到背包（不知道身上裝備，裝備類先給中間分數）；🤖 開著時會自動開背包看'}</div>`;
+    if (sh.note) h += `<div class="n bad">${esc(sh.note)}</div>`;
+    const planIds = sh.plan.map(p => p.name);
+    for (const x of sh.ranked) {
+      const k = planIds.indexOf(x.name);
+      const cls = x.score >= 3 ? 'good' : x.score >= 1 ? 'mid' : 'dim';
+      h += `<div class="opt${k >= 0 ? ' best' : ''}"><div class="t">${k >= 0 ? `⭐${k + 1} ` : ''}${esc(x.item || x.name)}　<span class="${cls}">優先度 ${x.score}</span>　<span class="dim">${x.price != null ? x.price + ' 硬幣' : ''}${x.canBuy === false ? '（買不起）' : ''}</span></div>`;
+      if (x.why && x.why.length) h += `<div class="n dim">${esc(x.why.join('；'))}</div>`;
+      h += '</div>';
+    }
+    h += `<div class="n">${sh.plan.length ? '建議依序買：' + esc(sh.plan.map(p => `${p.item}（${p.price}）`).join(' → ')) : '沒有值得買的（優先度都低於 3 或買不起）'}</div>`;
+    if (boughtLog.length) h += `<div class="n good">🤖 這次已買：${esc(boughtLog.join('、'))}</div>`;
+    return h + '</div>';
+  }
+
+  function renderSettings() {
+    $('charName').value = S.charName || '';
+    $('stats').innerHTML = STATS.map(st => `<span>${st}<input type="number" data-st="${st}" placeholder="?" value="${S.stats[st] === '' || S.stats[st] == null ? '' : Number(S.stats[st])}"></span>`).join('');
+    const L = Object.entries(S.learned || {});
+    $('learnedTxt').textContent = L.length ? '已從畫面學到：' + L.map(([k, v]) => `${k} ${v >= 0 ? '+' : ''}${v}`).join('、') + '（優先使用）' : '';
+    $('rules').value = S.customRules || '';
+    $('top').value = S.mainTop; $('topVal').textContent = Math.round(S.mainTop * 100) + '%';
+    $('raw').checked = !!S.showRaw;
+    $('autoSheet').checked = !!S.autoSheet;
+    $('autoBuy').checked = S.autoBuy !== false;
+    $('overlayOn').checked = S.overlay !== false;
+    $('compactOn').checked = S.compact !== false;
+    $('autoLoop').checked = S.autoLoop !== false;
+    $('build').value = S.build || 'solo';
+    $('ocrEngine').value = S.ocrEngine === 'paddle' ? 'paddle' : 'tesseract';
+    $('invTxt').textContent = S.inv ? invText(S.inv) : '（還沒讀過；逛商店時會自動讀）';
+    $('playDelay').value = S.playDelay;
+    $('dangerPause').checked = S.dangerPause !== false;
+    $('dangerHp').value = S.dangerHp; $('dangerSan').value = S.dangerSan; $('stuckSec').value = S.stuckSec;
+    $('notifyOn').checked = S.notify !== false;
+    $('autoUse').checked = S.autoUse !== false;
+    $('avoidDecimal').checked = S.avoidDecimal !== false;
+    $('autoCraft').checked = S.autoCraft !== false;
+    $('badLevels').value = (S.badLevels || []).join('、');
+    for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) $(k).value = S[k];
+    $('runsTxt').textContent = runs.length ? `已記錄 ${runs.length} 局` : '（還沒有紀錄）';
+  }
+
+  // ---------- 分析 ----------
+  function layout() {
+    const cv = document.querySelector('#game') || document.querySelector('canvas');
+    const r = cv ? cv.getBoundingClientRect() : { left: 0, top: 0, width: innerWidth, height: innerHeight };
+    const main = Object.assign({}, REG.DEFAULT.main, { y0: S.mainTop });
+    return { vw: innerWidth, vh: innerHeight, canvas: { x: r.left, y: r.top, w: r.width, h: r.height }, regions: { main, header: REG.DEFAULT.header, party: REG.DEFAULT.party } };
+  }
+
+  // 升級偵測：隊伍卡「名字 Lv2（你）」的等級變大（連續兩次讀到同一個數字才算，免得 OCR 讀錯）
+  let levelUpPending = false, lvSeen = 0, lvCand = 0, lvCandN = 0;
+  function checkLevel(party) {
+    const l = (party || []).map(o => o.text).find(t => /[（(][^）)]{0,2}你/.test(t));
+    const m = l && l.match(/[LlI1|][vVy]\s*(\d{1,2})[A-Za-z|!]{0,2}\s*[★☆*]?\s*[（(]/);
+    if (!m) return;
+    const lv = Number(m[1]);
+    if (lv === lvCand) lvCandN++; else { lvCand = lv; lvCandN = 1; }
+    if (lvCandN < 2 || lv === lvSeen) return;
+    if (lvSeen && lv === lvSeen + 1) {
+      levelUpPending = true;
+      const H = globalThis.HulinShop;
+      if (H && H.nextStatPoint) showPlay(`⬆ 升到 Lv${lv}：建議把屬性點加在「${H.nextStatPoint(S.sheet, S.build)}」（流派：${H.BUILDS[S.build || 'solo'].name}）`);
+      setTimeout(() => { levelUpPending = false; }, 180000);
+    }
+    lvSeen = lv;
+  }
+
+  // 隊伍卡上「（你）」的名字：連續兩次認到同一個才採用；換了角色就清掉舊的加值
+  // 名字後面黏到的「Lv1」「Lv1l」「1v2★」之類（隊伍卡的等級）
+  const cleanName = n => { if (!n) return n; const c = n.replace(/[LlI1|][vVy]\d{1,2}[A-Za-z★☆*|!]{0,2}$/, ''); return c.length >= 2 ? c : n; };
+  function updateName(name) {
+    name = cleanName(name);
+    if (S.charName && cleanName(S.charName) !== S.charName) { S.charName = cleanName(S.charName); save(); }
+    if (!name || name === S.charName) return;
+    // 同一個名字的誤讀（差一個字，或後面多黏了「Lv1」之類的字）：留比較短的那個，不當成換角色
+    if (S.charName && similarName(S.charName, name)) {
+      if (name.length < S.charName.length) {
+        if (S.sheetFor === S.charName) S.sheetFor = name;
+        if (S.learnedFor === S.charName) S.learnedFor = name;
+        S.charName = name; save();
+      }
+      return;
+    }
+    // 還沒有名字就直接採用；要「換」名字（可能是換角色）才需要連續兩次認到同一個
+    if (S.charName && name !== nameCand) { nameCand = name; return; }
+    const sameChar = S.learnedFor && similarName(S.learnedFor, name);
+    if (!sameChar) { S.learned = {}; S.sheet = null; S.sheetFor = ''; S.bought = {}; }
+    S.charName = name; S.learnedFor = name;
+    if (sameChar && S.sheet) S.sheetFor = name; // 同一個角色只是名字認法不同：不用重讀
+    save();
+  }
+  function similarName(a, b) {
+    if (!a || !b) return false;
+    a = cleanName(a); b = cleanName(b);
+    if (a === b) return true;
+    if (Math.min(a.length, b.length) < 3) return false;
+    const [s, l] = a.length <= b.length ? [a, b] : [b, a];
+    if (l.startsWith(s) && l.length - s.length <= 3) return true;
+    return levenshtein(a, b) <= 1;
+  }
+  function levenshtein(a, b) {
+    const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    return d[a.length][b.length];
+  }
+
+  // ---------- 操作遊戲（模擬滑鼠／鍵盤；Unity 不檢查事件是不是真人產生的）----------
+  const gameCanvas = () => document.querySelector('#game') || document.querySelector('canvas');
+  // 遊戲視窗不在前景（例如切去別的視窗）時，Unity 會把滑鼠／鍵盤輸入全部擱著不處理，
+  // 所以每次操作前先送一個「視窗拿到焦點」事件讓它恢復接收輸入。
+  async function wakeGame() {
+    if (document.hasFocus()) return;
+    window.dispatchEvent(new FocusEvent('focus'));
+    await sleep(80);
+  }
+  async function gameClick(x, y) {
+    const cv = gameCanvas();
+    if (!cv) return;
+    clearOverlay();
+    await wakeGame();
+    const o = b => ({ bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: b, view: window });
+    const p = { pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    cv.dispatchEvent(new PointerEvent('pointermove', { ...o(0), ...p }));
+    cv.dispatchEvent(new MouseEvent('mousemove', o(0)));
+    await sleep(60);
+    cv.dispatchEvent(new PointerEvent('pointerdown', { ...o(1), ...p }));
+    cv.dispatchEvent(new MouseEvent('mousedown', o(1)));
+    await sleep(90);
+    cv.dispatchEvent(new PointerEvent('pointerup', { ...o(0), ...p }));
+    cv.dispatchEvent(new MouseEvent('mouseup', o(0)));
+    cv.dispatchEvent(new MouseEvent('click', o(0)));
+  }
+  async function gameKey(key, code, keyCode) {
+    const cv = gameCanvas();
+    if (!cv) return;
+    clearOverlay();
+    await wakeGame();
+    try { cv.focus({ preventScroll: true }); } catch (e) {}
+    for (const type of ['keydown', 'keyup']) {
+      const e = new KeyboardEvent(type, { key, code, bubbles: true, cancelable: true, composed: true, view: window });
+      for (const k of ['keyCode', 'which']) Object.defineProperty(e, k, { get: () => keyCode });
+      cv.dispatchEvent(e);
+    }
+  }
+
+  // 滾輪：Unity 的清單（背包、商店）用滾輪捲動；ticks > 0 往下
+  async function gameScroll(x, y, ticks) {
+    const cv = gameCanvas();
+    if (!cv) return;
+    await wakeGame();
+    const o = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, view: window };
+    // Unity 用 pointermove 記滑鼠位置（只送 mousemove 的話，滾輪會捲到真正滑鼠所在的地方）
+    cv.dispatchEvent(new PointerEvent('pointermove', { ...o, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    cv.dispatchEvent(new MouseEvent('mousemove', o));
+    await sleep(40);
+    for (let i = 0; i < Math.abs(ticks); i++) {
+      cv.dispatchEvent(new WheelEvent('wheel', { ...o, deltaY: ticks > 0 ? 120 : -120, deltaMode: 0 }));
+      await sleep(35);
+    }
+  }
+
+  // 截一張目前畫面 → ImageBitmap（失敗時顯示原因並回傳 null）
+  function panelCovers(regions) {
+    if (!S.visible) return false;
+    const pr = host.shadowRoot ? (shadow.querySelector('.panel') || host).getBoundingClientRect() : host.getBoundingClientRect();
+    if (!pr.width || !pr.height) return false;
+    const C = layout().canvas;
+    return regions.some(r => r && pr.left < C.x + r.x1 * C.w && pr.right > C.x + r.x0 * C.w && pr.top < C.y + r.y1 * C.h && pr.bottom > C.y + r.y0 * C.h);
+  }
+  const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
+  // 連續好幾次截圖的動作（讀屬性、讀背包、挑開局裝備）：整段藏一次就好，不要每張截圖都藏一下又出現（會一閃一閃）
+  let hideHold = 0;
+  async function withPanelHidden(fn) {
+    if (hideHold++ === 0) { host.style.visibility = 'hidden'; await nextFrame(); await nextFrame(); await sleep(30); }
+    try { return await fn(); }
+    finally { if (--hideHold === 0) host.style.visibility = ''; }
+  }
+  async function captureBitmap(hidePanel) {
+    let cap;
+    if (hidePanel && !hideHold) {
+      host.style.visibility = 'hidden';
+      try { await nextFrame(); await nextFrame(); await sleep(30); cap = await chrome.runtime.sendMessage({ type: 'capture' }); }
+      finally { host.style.visibility = ''; }
+    } else cap = await chrome.runtime.sendMessage({ type: 'capture' });
+    if (!cap) throw new Error('沒有回應');
+    if (cap.error) {
+      needGrant = !!cap.needGrant;
+      if (cap.needGrant) setStatus('需要授權截圖：請按一下工具列上的「後室小幫手」圖示，或按 Alt+Q。', 'err');
+      else setStatus(cap.error, 'err');
+      return null;
+    }
+    needGrant = false;
+    if (cap.skipped) return null;
+    const bm = await createImageBitmap(await (await fetch(cap.dataUrl)).blob());
+    return (hidePanel || hideHold) ? bm : maskOverlay(bm);
+  }
+  // 不藏面板的快速檢查：截圖後把面板蓋到的地方塗黑，只算讀取範圍的亮字縮圖（看畫面有沒有變）
+  async function quickThumb(bmp, L) {
+    const C = L.canvas, k = bmp.width / innerWidth, r = L.regions.main;
+    const x0 = Math.round((C.x + r.x0 * C.w) * k), y0 = Math.round((C.y + r.y0 * C.h) * k);
+    const w = Math.max(8, Math.round((r.x1 - r.x0) * C.w * k)), h = Math.max(8, Math.round((r.y1 - r.y0) * C.h * k));
+    const sc = Math.min(1, 480 / w), cw = Math.max(8, Math.round(w * sc)), ch = Math.max(8, Math.round(h * sc));
+    const c = new OffscreenCanvas(cw, ch), g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(bmp, x0, y0, w, h, 0, 0, cw, ch);
+    const pr = (shadow.querySelector('.panel') || host).getBoundingClientRect();
+    if (S.visible && pr.width) {
+      g.fillStyle = '#000';
+      g.fillRect((pr.left * k - x0) * sc - 4, (pr.top * k - y0) * sc - 4, pr.width * k * sc + 8, pr.height * k * sc + 8);
+    }
+    const id = g.getImageData(0, 0, cw, ch);
+    return globalThis.HulinPre.thumbHash({ data: id.data, width: cw, height: ch });
+  }
+
+  // ---------- 讀角色屬性：按 B 開背包 → 讀左邊的屬性區 → 再按 B 關掉 ----------
+  async function readSheetNow(manual) {
+    if (busy) { await sleep(300); if (busy) return; }
+    busy = true;
+    cancelPending();
+    let rows = null;
+    try {
+      showPlay('📋 讀取角色屬性：打開背包…');
+      await gameKey('b', 'KeyB', 66);
+      await sleep(700);
+      let opened = false;
+      await withPanelHidden(async () => {
+      // 背包打開有淡入動畫；用屬性條的黃色方塊找到屬性區（不管視窗比例），讀不到就再等一下重試
+      for (let attempt = 0; attempt < 4 && !rows; attempt++) {
+        if (attempt) await sleep(600);
+        const bmp = await captureBitmap(true); // 面板先藏起來，免得蓋到背包
+        if (!bmp) { if (needGrant) break; continue; }   // 截圖暫時失敗（例如每秒次數上限）：等一下再試，不要整個放棄
+        let ls;
+        try {
+          const lay = layout();
+          const reg = globalThis.HulinOcr.findSheetRegion(bmp, lay);
+          if (reg) opened = true;
+          else if (attempt < 3) continue;
+          ls = await globalThis.HulinOcr.readSheet(bmp, lay, reg || REG.DEFAULT.sheet, { base: chrome.runtime.getURL('') });
+        } finally { bmp.close(); }
+        if (ls.some(l => /背包|裝備|經驗|等級|攻擊|先攻|防禦|屬性/.test(l.text))) opened = true;
+        rows = Adv.parseSheet(ls);
+      }
+      // 背包開著：順便讀身上的裝備和背包裡的東西（商店優先度要用）
+      if (opened && globalThis.HulinShop && globalThis.HulinShop.ready) {
+        try { const inv = await readInvWhileOpen(); if (inv) { const keep = Object.assign({}, inv); delete keep.rowsAt; S.inv = keep; S.invAt = Date.now(); S.invFor = S.charName || ''; save(); } } catch (e) {}
+      }
+      });
+      // 只有確定背包有打開才再按一次 B（不然反而會把它打開）
+      if (opened || rows) { await gameKey('b', 'KeyB', 66); await sleep(600); }
+      if (!rows && !manual) sheetFailAt = Date.now();
+      if (rows) {
+        S.sheet = rows; S.sheetFor = S.charName || '';
+        S.learned = Object.assign({}, S.learned, rows);
+        if (S.charName) S.learnedFor = S.charName;
+        save();
+        showPlay('📋 已從背包讀到屬性：' + STATS.map(k => `${k}${rows[k] >= 0 ? '+' : ''}${rows[k]}`).join(' '));
+        setTimeout(() => { if (/^📋 已從背包/.test(playMsg)) showPlay(''); }, 5000);
+      } else {
+        showPlay('📋 讀不到屬性' + (opened ? '（背包有開，但看不清楚）' : '（背包沒有打開；聊天框在打字時按 B 不會開背包）') + '。可以在 ⚙ 按「讀取角色屬性」再試一次。');
+      }
+    } catch (e) {
+      showPlay('📋 讀取屬性失敗：' + String((e && e.message) || e));
+    } finally { busy = false; }
+    if (rows && lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
+    if (manual || rows) analyzeNow(true);
+  }
+
+  // ---------- 讀背包內容（背包視窗已經打開時）----------
+  // 右側清單：上面 11 列是身上的裝備，捲到下面是「背包裡」的物品（名稱一行＋說明一行）
+  const INV_BG = [71, 68, 56];
+  function invColumn(bmp, lay) {
+    // 物品列的說明文字很長時，一列裡底色不到一半 → rowFrac 放寬，再把貼得很近的段落併回同一列
+    const cols = globalThis.HulinOcr.findBoxColumns(bmp, lay, { x0: 0.3, y0: 0.15, x1: 0.99, y1: 0.98 }, INV_BG, 7, { rowFrac: 0.15 });
+    const col = cols.sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0))[0] || null;
+    if (col) {
+      // 只併「很矮的碎段」：正常的物品列之間縫隙也可能只有 0.3%（視窗比較矮時），不能只看縫隙大小
+      const hs = col.rows.map(r => r.y1 - r.y0).sort((x, y) => x - y);
+      const typ = hs[Math.floor(hs.length * 0.75)] || 0;
+      const rows = [];
+      for (const r of col.rows) {
+        const last = rows[rows.length - 1];
+        const short = typ && ((r.y1 - r.y0) < typ * 0.6 || (last && (last.y1 - last.y0) < typ * 0.6));
+        if (last && r.y0 - last.y1 < 0.004 && short) last.y1 = r.y1; else rows.push(Object.assign({}, r));
+      }
+      col.rows = rows;
+    }
+    return col;
+  }
+  // 物品要穿在哪一格（只挑空著的格子）；不是裝備或格子都滿了就回傳 null
+  const SLOT_KEY = { 3: ['右手', '左手'], 4: ['頭部'], 5: ['身體'], 6: ['腳部'], 7: ['飾品', '飾品2'], 8: ['背包'], 9: ['手套'], 10: ['斗篷'], 11: ['腰間'] };
+  function emptySlotFor(inv, it) {
+    if (!it || !inv || !inv.equip || !SLOT_KEY[it.slot]) return null;
+    const keys = SLOT_KEY[it.slot];
+    if (it.slot === 3) {
+      // 武器：右手空著（空手）才穿
+      return inv.equip['右手'] === null ? '右手' : null;
+    }
+    return keys.find(k => inv.equip[k] === null) || null;
+  }
+  async function readInvWhileOpen(opts) {
+    opts = opts || {};
+    const O = globalThis.HulinOcr, H = globalThis.HulinShop, base = chrome.runtime.getURL('');
+    if (!H || !H.ready) return null;
+    const lay = layout();
+    // 先捲回最上面（上次可能停在下面）
+    await gameScroll(lay.canvas.x + 0.65 * lay.canvas.w, lay.canvas.y + 0.6 * lay.canvas.h, -40);
+    await sleep(350);
+    // 背包是慢慢淡入的（約 1～3 秒），淡入時顏色比較暗、認不出物品列：等到認得出來為止（最多約 4 秒）
+    let bmp = null, col = null, equipLines;
+    for (let t = 0; t < 8; t++) {
+      if (t) await sleep(500);
+      bmp = await captureBitmap(true);
+      if (!bmp) { if (needGrant) break; continue; }
+      col = invColumn(bmp, lay);
+      if (col && col.rows.length >= 4) break;
+      bmp.close(); bmp = null;
+    }
+    if (!bmp) { invFail = col ? 'column:' + col.rows.length : 'column:none'; return null; }
+    try {
+      equipLines = await O.ocrRegion(bmp, lay, { x0: col.x0, x1: col.x0 + (col.x1 - col.x0) * 0.72, y0: 0.1, y1: 0.98 }, { base, maxLines: 40 });
+    } finally { bmp.close(); }
+    const inv = H.parseInventory(equipLines);
+    if (!inv.seen) { invFail = 'parse:' + equipLines.map(l => l.text).join('/').slice(0, 300); return null; }
+    invFail = '';
+    const C = lay.canvas, w = col.x1 - col.x0;
+    const cx = C.x + (col.x0 + w / 2) * C.w, cy = C.y + 0.6 * C.h;
+    // 物品列：捲到下面，一列一列讀「名稱＋說明」；捲不動（內容一樣）就停
+    let bag = {}, seen = new Set(), rowsAt = [], dbg = [];
+    let prevKey = '';
+    // 掛機時：背包裡有能穿的裝備、而那個欄位空著 → 直接按那一列的「裝備」鍵（穿上後清單會變，從頭重讀）
+    const canEquip = opts.equip !== false && S.autoPlay && S.autoBuy !== false;
+    const equipTried = new Set(), equipped = [];
+    let equipAgain = false;
+    // 自動用道具：needs＝['heal','calm','food','water'] 裡還沒解決的；用掉一樣就從頭重讀（清單會變）
+    const needs = Array.isArray(opts.use) ? opts.use.slice() : [];
+    const useTried = new Set(), used = [];
+    for (let pass = 0; pass < 6; pass++) {
+      await gameScroll(cx, cy, 12);
+      await sleep(450);
+      bmp = await captureBitmap(true);
+      if (!bmp) break;
+      const texts = [];
+      try {
+        // 左右邊界用最上面裝備列量到的（物品列左邊有把手和「?」圖示，把手變灰時會把左緣量歪）；只取這次的列高
+        const c2 = col, found = invColumn(bmp, lay) || col;
+        for (const r of found.rows) {
+          if (r.y1 - r.y0 < 0.025) continue;
+          const ls = await O.ocrRegion(bmp, lay, { x0: c2.x0 + 0.105 * w, x1: c2.x0 + 0.81 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 3 });
+          dbg.push(pass + ':' + Math.round(r.y0 * 1000) + '-' + Math.round(r.y1 * 1000) + ':' + ls.map(l => l.text).join('/'));
+          if (ls.length < 2) continue;                 // 裝備列只有一行；物品列有名稱＋說明兩行
+          const raw = ls[0].text.replace(/\s+(消耗品|工具|道具|武器|彈藥|頭部|身體|腳部|飾品|背包|手套|斗篷|腰間).*$/, '').trim();
+          const desc = ls.slice(1).map(l => l.text).join(' ');
+          texts.push(raw);
+          if (seen.has(raw)) continue;
+          seen.add(raw);
+          // 名稱那一行再用幾種放大倍數讀，挑跟資料庫最像的
+          const nm = await ocrItemName(bmp, lay, { x0: c2.x0 + 0.105 * w, x1: c2.x0 + 0.6 * w, y0: r.y0 + 0.04 * (r.y1 - r.y0), y1: r.y0 + 0.55 * (r.y1 - r.y0) }, desc, [raw]);
+          const f = nm.id ? nm : H.findItem(raw, 0.5, desc);
+          dbg.push('  → ' + (nm.text || '') + ' = ' + (f ? f.name : '？'));
+          if (!f) continue;
+          const name = raw;
+          const n = Number((name.match(/[x×X]\s*(\d+)/) || [])[1] || 1);
+          const xi = H.item(f.id);
+          const covers = needs.length && used.length < 3 && xi && xi.slot === 0 && !useTried.has(f.id) ? needs.filter(nd => (xi[nd] || 0) > 0) : [];
+          if (covers.length) {
+            useTried.add(f.id);
+            const bl = await O.ocrRegion(bmp, lay, { x0: c2.x0 + 0.76 * w, x1: c2.x0 + 0.92 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 1, targetWidth: 200 });
+            // 消耗品右邊是「吃／喝／使用」和「丟掉」；第一顆鍵的位置跟裝備的「穿上」一樣
+            const b = bl.find(l => /吃|喝|使|用|服|食/.test(l.text) && !/丟/.test(l.text));
+            dbg.push('  使用鍵？' + bl.map(l => l.text).join('/'));
+            if (b) {
+              await gameClick(C.x + (c2.x0 + 0.86 * w) * C.w, b.y);
+              await sleep(900);
+              used.push(itemName(f.id));
+              for (const nd of covers) needs.splice(needs.indexOf(nd), 1);
+              equipAgain = true;
+              break;
+            }
+          }
+          const key = canEquip && !equipTried.has(f.id) ? emptySlotFor(inv, H.item(f.id)) : null;
+          if (key) {
+            equipTried.add(f.id);
+            const bl = await O.ocrRegion(bmp, lay, { x0: c2.x0 + 0.76 * w, x1: c2.x0 + 0.92 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 1, targetWidth: 200 });
+            // 裝備類物品右邊只有「穿上」和「丟掉」兩顆鍵；小字常讀錯（「穿上」→「還」），只要不是別的鍵就點固定位置
+            const b = bl.find(l => l.text.trim() && !/丟|使用|喝|吃/.test(l.text));
+            dbg.push('  裝備鍵？' + bl.map(l => l.text).join('/'));
+            if (b) {
+              await gameClick(C.x + (c2.x0 + 0.86 * w) * C.w, b.y);
+              await sleep(700);
+              inv.equip[key] = f.id;
+              equipped.push(itemName(f.id));
+              equipAgain = true;
+              break;
+            }
+          }
+          bag[f.id] = (bag[f.id] || 0) + n;
+          rowsAt.push({ id: f.id, y: C.y + (r.y0 + (r.y1 - r.y0) * 0.3) * C.h, x1: C.x + c2.x1 * C.w, w: w * C.w });
+        }
+      } finally { bmp.close(); }
+      if (equipAgain) {
+        // 剛穿上一件：清單變了，捲回最上面重新讀物品
+        equipAgain = false;
+        bag = {}; seen.clear(); rowsAt.length = 0; prevKey = '';
+        await gameScroll(cx, cy, -40); await sleep(350);
+        continue;
+      }
+      const k = texts.join('/');
+      if (k === prevKey) break;
+      prevKey = k;
+    }
+    await gameScroll(cx, cy, -40);
+    if (equipped.length) { inv.equipped = equipped; showPlay('🎒 穿上了：' + equipped.join('、')); }
+    if (used.length) inv.used = used;
+    inv.bag = bag;
+    inv.rowsAt = rowsAt;
+    lastInvDebug = dbg;
+    return inv;
+  }
+
+  // 按 B 開背包 → 讀裝備與物品 → 再按 B 關掉；結果存在 S.inv
+  async function readInvNow(reason) {
+    if (busy) { await sleep(300); if (busy) return null; }
+    busy = true;
+    cancelPending();
+    let inv = null;
+    try {
+      showPlay('🎒 ' + (reason || '讀背包') + '：打開背包…');
+      await gameKey('b', 'KeyB', 66);
+      await sleep(900);
+      await withPanelHidden(async () => {
+        for (let attempt = 0; attempt < 3 && !inv; attempt++) {
+          if (attempt) await sleep(600);
+          inv = await readInvWhileOpen();
+        }
+      });
+      // 讀不到內容也要確認背包是不是開著：開著就關掉，不然全自動會一直對著背包亂點
+      let open = !!inv;
+      if (!inv) {
+        const bmp = await captureBitmap(true);
+        if (bmp) { try { open = !!globalThis.HulinOcr.findSheetRegion(bmp, layout()); } finally { bmp.close(); } }
+      }
+      if (open) { await gameKey('b', 'KeyB', 66); await sleep(600); }
+      if (inv) storeInv(inv);
+      else showPlay('🎒 讀不到背包內容' + (open ? '（背包已關上）' : '（背包可能沒打開）'));
+    } catch (e) {
+      showPlay('🎒 讀背包失敗：' + String((e && e.message) || e));
+    } finally { busy = false; }
+    return inv;
+  }
+  function storeInv(inv) {
+    const keep = Object.assign({}, inv);
+    delete keep.rowsAt; delete keep.equipped; delete keep.used;
+    S.inv = keep; S.invAt = Date.now(); S.invFor = S.charName || '';
+    save();
+    showPlay('🎒 ' + (inv.equipped ? '穿上了 ' + inv.equipped.join('、') + '。' : '') + '背包：' + invText(keep));
+    setTimeout(() => { if (/^🎒 (穿上了|背包：)/.test(playMsg)) showPlay(''); }, 6000);
+  }
+  const itemName = id => { const x = globalThis.HulinShop && globalThis.HulinShop.ready ? globalThis.HulinShop.item(id) : null; return x ? x.n : String(id).replace(/^\?/, ''); };
+  function invText(inv) {
+    if (!inv) return '還沒讀過';
+    const eq = Object.entries(inv.equip || {});
+    const empty = eq.filter(([, v]) => v === null).map(([k]) => k.replace('2', ''));
+    const worn = eq.filter(([, v]) => v).map(([k, v]) => `${k.replace('2', '')} ${itemName(v)}`);
+    const bag = Object.entries(inv.bag || {}).map(([id, n]) => itemName(id) + (n > 1 ? '×' + n : ''));
+    return [inv.coins != null ? `硬幣 ${inv.coins}` : '', inv.cap ? `背包 ${inv.used}/${inv.cap} 格` : '',
+      worn.length ? '穿著：' + worn.join('、') : '', empty.length ? '空欄位：' + empty.join('、') : '',
+      bag.length ? '背包裡：' + bag.join('、') : '背包裡：（沒有）'].filter(Boolean).join('；');
+  }
+
+  // ---------- 販賣機／商店 ----------
+  // 商品卡片：灰底（選中的那張變黃）兩欄；卡片上有名稱、說明、「N 硬幣」和購買／買不了按鈕
+  const CARD_BG = [[73, 70, 59], [108, 96, 40], [72, 63, 22]];
+  // 物品名稱是粗體字，放大倍數不同時 OCR 錯的字不一樣：兩種大小各讀一次，取跟資料庫最像的
+  // extra：別的地方已經讀到的名稱（例如整列 OCR 的第一行），一起比
+  async function ocrItemName(bmp, lay, region, hint, extra) {
+    const O = globalThis.HulinOcr, H = globalThis.HulinShop, base = chrome.runtime.getURL('');
+    let best = null, first = '';
+    const clean = t => String(t || '').replace(/\s+(消耗品|工具|道具|武器|彈藥|頭部|身體|腳部|飾品|背包|手套|斗篷|腰間).*$/, '').split(/\s{2,}/)[0].trim();
+    for (const t0 of extra || []) {
+      const t = clean(t0);
+      const f = t && H && H.ready ? H.findItem(t, 0.5, hint) : null;
+      if (f && (!best || f.sim > best.sim)) best = Object.assign({ text: t }, f);
+    }
+    if (best && best.sim >= 0.99) return best;
+    for (const tw of [1200, 700, 450]) {
+      const ls = await O.ocrRegion(bmp, lay, region, { base, maxLines: 3, targetWidth: tw });
+      const t = ls.length ? clean(ls[0].text) : '';
+      if (!first) first = t;
+      const f = t && H && H.ready ? H.findItem(t, 0.5, hint) : null;
+      if (f && (!best || f.sim > best.sim)) best = Object.assign({ text: t }, f);
+      if (best && best.sim >= 0.99) break;
+    }
+    return best || { text: first, id: undefined, name: first, sim: 0 };
+  }
+  async function readShop(bmp, lay) {
+    const O = globalThis.HulinOcr, base = chrome.runtime.getURL('');
+    const cols = O.findBoxColumns(bmp, lay, { x0: 0.05, y0: 0.15, x1: 0.66, y1: 0.9 }, CARD_BG, 8, { colFrac: 0.08, rowFrac: 0.2 });
+    if (!cols.length) return null;
+    const C = lay.canvas;
+    const cards = [];
+    let top = 1, bottom = 0;
+    for (const c of cols.slice(0, 3)) {
+      const rows = [];
+      for (const r of c.rows) {
+        const last = rows[rows.length - 1];
+        if (last && r.y0 - last.y1 < 0.007) last.y1 = r.y1; else rows.push(Object.assign({}, r));
+      }
+      for (const r of rows) {
+        if (r.y1 - r.y0 < 0.07) continue;
+        const ls = await O.ocrRegion(bmp, lay, { x0: c.x0, x1: c.x1, y0: r.y0, y1: r.y1 }, { base, maxLines: 6 });
+        let pl = ls.find(l => /\d+\s*硬[幣弊]/.test(l.text));
+        let price = pl ? Number(pl.text.match(/(\d+)\s*硬[幣弊]/)[1]) : null;
+        if (!pl) {
+          // 選中的卡片是金底白字，價格數字常被吃掉（只讀到「硬幣」）：只把價格那一小塊放大再讀
+          const ql = ls.find(l => /硬[幣弊]/.test(l.text) && l.y != null);
+          if (ql) {
+            const yc = (ql.y - C.y) / C.h;
+            const pr = await O.ocrRegion(bmp, lay, { x0: c.x0, x1: c.x0 + 0.32 * (c.x1 - c.x0), y0: yc - 0.025, y1: yc + 0.025 }, { base, maxLines: 1, targetWidth: 320 });
+            const m = pr.map(l => l.text).join(' ').match(/(\d+)\s*硬?/);
+            if (m) { pl = ql; price = Number(m[1]); }
+          }
+        }
+        if (!ls.length || !pl) continue;
+        top = Math.min(top, r.y0); bottom = Math.max(bottom, r.y1);
+        const desc = ls.slice(1).filter(l => l !== pl).map(l => l.text).join(' ');
+        // 名稱在卡片左上（約上 30%、左 65%）
+        const nm = await ocrItemName(bmp, lay, { x0: c.x0 + 0.01 * (c.x1 - c.x0), x1: c.x0 + 0.65 * (c.x1 - c.x0), y0: r.y0, y1: r.y0 + 0.3 * (r.y1 - r.y0) }, desc, [ls[0].text]);
+        const name = nm.id ? nm.name : (nm.text || ls[0].text.split(/\s{2,}/)[0].trim());
+        cards.push({
+          name, id: nm.id, desc, price,
+          cant: /買不了|不夠/.test(pl.text),
+          x: Math.round(C.x + (c.x1 - (c.x1 - c.x0) * 0.18) * C.w), y: pl.y,
+          box: { x0: C.x + c.x0 * C.w, x1: C.x + c.x1 * C.w, y0: C.y + r.y0 * C.h, y1: C.y + r.y1 * C.h },
+        });
+      }
+    }
+    if (!cards.length) return null;
+    // 上方「硬幣 6 背包 3/10 格」、下方「買好了，繼續探索」
+    const head = await O.ocrRegion(bmp, lay, { x0: Math.max(0, cols[0].x0 - 0.03), x1: 0.99, y0: Math.max(0, top - 0.15), y1: top - 0.01 }, { base, maxLines: 4 });
+    const ht = head.map(l => l.text).join(' ');
+    const sh = { cards, coins: null, used: null, cap: null, done: null, title: head.length ? head[0].text.split(/\s{2,}/)[0].replace(/^\S\s+(?=\S{2,})/, '').trim() : '' };
+    let m;
+    if ((m = ht.match(/硬[幣弊]\s*(\d+)/))) sh.coins = Number(m[1]);
+    if ((m = ht.match(/(\d+)\s*\/\s*(\d+)\s*格/))) { sh.used = Number(m[1]); sh.cap = Number(m[2]); }
+    const foot = await O.ocrRegion(bmp, lay, { x0: Math.max(0, cols[0].x0 - 0.03), x1: 0.75, y0: Math.min(0.9, bottom + 0.01), y1: 0.97 }, { base, maxLines: 8 });
+    const dl = foot.find(l => /買好了|繼續探索/.test(l.text));
+    if (dl) sh.done = { x: dl.x, y: dl.y };
+    return sh;
+  }
+
+  // ---------- 開局裝備（建角色時用點數挑，一列一樣：名稱、說明、「N 點」、－／＋）----------
+  async function gearRows(bmp, lay) {
+    const O = globalThis.HulinOcr, base = chrome.runtime.getURL('');
+    const cols = O.findBoxColumns(bmp, lay, { x0: 0.06, y0: 0.15, x1: 0.62, y1: 0.93 }, CARD_BG, 8, { colFrac: 0.08, rowFrac: 0.2 });
+    const c = cols.sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0))[0];
+    if (!c) return [];
+    const w = c.x1 - c.x0, C = lay.canvas, out = [];
+    for (const r of c.rows) {
+      if (r.y1 - r.y0 < 0.05) continue;
+      let m = null;
+      for (const tw of [160, 300]) {
+        const cost = await O.ocrRegion(bmp, lay, { x0: c.x0 + 0.66 * w, x1: c.x0 + 0.77 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 1, targetWidth: tw });
+        m = cost.length && cost[0].text.match(/(\d+)\s*[點黑默]?/);
+        if (m) break;
+      }
+      if (!m) continue;
+      const body = await O.ocrRegion(bmp, lay, { x0: c.x0 + 0.01 * w, x1: c.x0 + 0.66 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 3 });
+      const desc = body.slice(1).map(l => l.text).join(' ');
+      // 名稱那一行大約在列高的 15%～55%（切太緊會把字切掉）
+      const nm = await ocrItemName(bmp, lay, { x0: c.x0 + 0.01 * w, x1: c.x0 + 0.45 * w, y0: r.y0 + 0.08 * (r.y1 - r.y0), y1: r.y0 + 0.6 * (r.y1 - r.y0) }, desc, body.length ? [body[0].text] : []);
+      out.push({ name: nm.id ? nm.name : nm.text, id: nm.id, desc, cost: Number(m[1]),
+        plus: { x: Math.round(C.x + (c.x0 + 0.952 * w) * C.w), y: Math.round(C.y + (r.y0 + r.y1) / 2 * C.h) } });
+    }
+    return out;
+  }
+  async function gearHeader(bmp, lay) {
+    const O = globalThis.HulinOcr, base = chrome.runtime.getURL('');
+    const a = await O.ocrRegion(bmp, lay, { x0: 0.6, x1: 0.97, y0: 0.05, y1: 0.17 }, { base, maxLines: 2 });
+    const t = a.map(l => l.text).join(' ');
+    const m = t.match(/(\d+)\s*\/\s*(\d+)\s*點/);
+    const d = await O.ocrRegion(bmp, lay, { x0: 0.82, x1: 0.93, y0: 0.05, y1: 0.17 }, { base, maxLines: 1, targetWidth: 300 });
+    const done = d.find(l => /完成|成/.test(l.text));
+    return { left: m ? Number(m[1]) : null, total: m ? Number(m[2]) : null, done: done ? { x: done.x, y: done.y } : null };
+  }
+  let gearDoneFor = '';
+  // 建角色畫面的「挑選開局裝備（還剩 N 點）」按鈕：只在按鈕附近（右下）找字，免得跟左邊的字黏成一行而點歪
+  async function openGearPicker() {
+    if (busy) return;
+    busy = true;
+    try {
+      const lay = layout();
+      const bmp = await captureBitmap(panelCovers([{ x0: 0.33, x1: 0.645, y0: 0.72, y1: 0.95 }]));
+      if (!bmp) return;
+      let ls;
+      try { ls = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.33, x1: 0.645, y0: 0.72, y1: 0.95 }, { base: chrome.runtime.getURL(''), maxLines: 4 }); }
+      finally { bmp.close(); }
+      const l = ls.find(x => /開局裝備|局裝/.test(x.text));
+      if (l) { showPlay('🎒 打開「挑選開局裝備」'); await gameClick(l.x + 40, l.y); }
+    } finally { busy = false; }
+  }
+  // 一行 OCR 裡常黏了好幾個按鈕（「看完整紀錄 回到大廳」）：用字寬（≈行高）從比較近的那一端推算某幾個字的中心
+  function wordX(l, re) {
+    const t = l.text, m = t.match(re);
+    if (!m || l.xl == null) return l.x;
+    const wt = ch => /\s/.test(ch) ? 0.4 : /[!-~]/.test(ch) ? 0.55 : 1;
+    const chars = [...t];
+    let before = 0, total = 0, mw = 0;
+    const mi = [...t.slice(0, m.index)].length, ml = [...m[0]].length;
+    chars.forEach((ch, i) => { const w = wt(ch); total += w; if (i < mi) before += w; else if (i < mi + ml) mw += w; });
+    const cw = l.yb != null ? (l.yb - l.yt) * 0.95 : (l.xr - l.xl) / total;
+    const mid = before + mw / 2;
+    return mid <= total / 2 ? l.xl + mid * cw : l.xr - (total - mid) * cw;
+  }
+
+  // 過場／結局的多頁文字（右下有「點一下：下一頁」與「跳過 »」）：掛機時直接按「跳過」
+  // 結算畫面（「看完整紀錄」「回到大廳」）：全自動而且要連續玩時按「回到大廳」
+  let skipAt = 0;
+  async function trySkipPages() {
+    if (busy || Date.now() - skipAt < 4000) return;
+    skipAt = Date.now();
+    busy = true;
+    try {
+      const lay = layout(), base = chrome.runtime.getURL('');
+      const bmp = await captureBitmap(panelCovers([{ x0: 0.5, x1: 1, y0: 0.82, y1: 1 }]));
+      if (!bmp) return;
+      let ls, res = [];
+      try {
+        ls = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.68, x1: 1, y0: 0.9, y1: 1 }, { base, maxLines: 2 });
+        if (S.autoLoop !== false && !ls.some(l => /跳|下一[頁页]|點一下/.test(l.text)))
+          res = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.5, x1: 0.95, y0: 0.82, y1: 0.97 }, { base, maxLines: 3 });
+        // 結算畫面左下的「這次冒險留下了記憶碎片…這一趟一共走過 N 個不同的層」：記進掛機紀錄
+        if (res.some(l => /回到大[廳厅]|到大[廳厅]/.test(l.text)) && curRun && !curRun.end) {
+          const rl = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.1, x1: 0.6, y0: 0.84, y1: 0.96 }, { base, maxLines: 3 });
+          endRun('結算', rl.map(l => l.text).join(' '));
+        }
+      } finally { bmp.close(); }
+      const all = ls.map(l => l.text).join(' ');
+      const sk = ls.find(x => /跳/.test(x.text) && !/下一[頁页]/.test(x.text));
+      const back = res.find(l => /回到大[廳厅]|到大[廳厅]/.test(l.text));
+      if (back) {
+        showPlay('🤖 這一局結束了：回到大廳，準備下一局');
+        await gameClick(wordX(back, /回到大[廳厅]|到大[廳厅]/), back.y);
+      } else if (/下一[頁页]|點一下/.test(all) || sk) {
+        const r = lay.canvas;
+        // 「跳過」按鈕在最右下角；讀不到位置時改點畫面中間（＝下一頁）
+        // 「跳過 »」按鈕固定在右下角（約畫布寬 86%～98%）；行的右緣常被雜訊拉長，不用推算
+        if (sk) { showPlay('🤖 已點「跳過」'); await gameClick(r.x + 0.92 * r.w, sk.y); }
+        else { showPlay('🤖 已點一下（下一頁）'); await gameClick(r.x + r.w / 2, r.y + r.h / 2); }
+      }
+    } finally { busy = false; }
+  }
+
+  // 大廳（建角色畫面）：開局裝備挑完後按「準備好了」，上面變成「開始冒險 (1/1)」就按它
+  let lobbyAt = 0, readyAt = 0;
+  async function lobbyStep() {
+    if (busy || Date.now() - lobbyAt < 4000) return;
+    lobbyAt = Date.now();
+    busy = true;
+    try {
+      const lay = layout(), base = chrome.runtime.getURL('');
+      const bmp = await captureBitmap(panelCovers([{ x0: 0.4, x1: 0.99, y0: 0, y1: 0.075 }]));
+      if (!bmp) return;
+      let top;
+      try { top = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.4, x1: 0.99, y0: 0, y1: 0.075 }, { base, maxLines: 1 }); }
+      finally { bmp.close(); }
+      const tl = top.find(l => /開始冒|始冒險|冒險/.test(l.text));
+      const m = tl && tl.text.match(/(\d+)\s*[\/／]\s*(\d+)/);
+      if (tl && m && Number(m[2]) > 0 && Number(m[1]) >= Number(m[2])) {
+        showPlay('🤖 開始冒險（下一局）');
+        await gameClick(wordX(tl, /開始冒險|始冒險|開始冒|冒險/), tl.y);
+        return;
+      }
+      // 按過「準備好了」20 秒內不再按（再按可能變成取消準備）
+      const ml = (lastRaw && lastRaw.main || []).find(l => /準備好了|備好了/.test(l.text));
+      if (ml && Date.now() - readyAt > 20000) {
+        readyAt = Date.now();
+        showPlay('🤖 已按「準備好了」');
+        await gameClick(wordX(ml, /準備好了|備好了/), ml.y);
+      } else if (!ml && !tl) showPlay('🤖 在大廳，找不到「準備好了」／「開始冒險」');
+    } finally { busy = false; }
+  }
+  async function closeGearPicker() {
+    if (busy) return;
+    busy = true;
+    try {
+      const bmp = await captureBitmap(panelCovers([{ x0: 0.6, x1: 0.97, y0: 0.05, y1: 0.17 }]));
+      if (!bmp) return;
+      let hd;
+      try { hd = await gearHeader(bmp, layout()); } finally { bmp.close(); }
+      if (hd.done) { showPlay('🎒 開局裝備：按「完成」'); await gameClick(hd.done.x, hd.done.y); await sleep(600); }
+    } finally { busy = false; }
+  }
+  async function autoStartGear() {
+    const H = globalThis.HulinShop;
+    if (busy || !H || !H.ready) return;
+    busy = true;
+    cancelPending();
+    const lay = layout(), C = lay.canvas;
+    const cx = C.x + 0.33 * C.w, cy = C.y + 0.55 * C.h;
+    const snap = async () => captureBitmap(true);
+    // 開局清單要截好幾張：整段藏一次面板（不要每張閃一下）
+    if (hideHold++ === 0) { host.style.visibility = 'hidden'; await nextFrame(); await nextFrame(); }
+    try {
+      let bmp = await snap();
+      if (!bmp) return;
+      let hd;
+      try { hd = await gearHeader(bmp, lay); } finally { bmp.close(); }
+      if (hd.left == null) { showPlay('🎒 開局裝備：讀不到剩幾點'); return; }
+      gearDoneFor = (S.charName || '') + '|' + hd.total;
+      // 讀完整個清單（要捲動）
+      showPlay(`🎒 開局裝備：剩 ${hd.left} 點，讀清單中…`);
+      const items = new Map();
+      await gameScroll(cx, cy, -40); await sleep(350);
+      let prev = '';
+      for (let pass = 0; pass < 10; pass++) {
+        bmp = await snap();
+        if (!bmp) break;
+        let rows;
+        try { rows = await gearRows(bmp, lay); } finally { bmp.close(); }
+        for (const r of rows) { const k = r.id || r.name; if (k && !items.has(k)) items.set(k, r); }
+        const key = rows.map(r => r.id || r.name).join('/');
+        if (key === prev) break;
+        prev = key;
+        await gameScroll(cx, cy, 5); await sleep(400);
+      }
+      // 新角色：裝備欄全空、背包空的
+      // （第二輪：上一輪已經挑到的東西算在背包裡，免得重複挑）
+      const have = Object.assign({}, gearHave);
+      const inv = { equip: Object.fromEntries(H.EQUIP_ROWS.map(s => [s, null])), bag: have, coins: hd.left, used: Object.values(have).reduce((a, b) => a + b, 0), cap: 10, seen: true };
+      const list = [...items.values()].map(r => ({ name: r.name, id: r.id, price: r.cost, canBuy: true }));
+      const picks = H.plan(inv, list, { min: 2, max: 12, build: S.build, attrs: charAttrs() });
+      lastGear = { items: H.rank(inv, list, { build: S.build, attrs: charAttrs() }), picks, left: hd.left, total: hd.total };
+      render();
+      showPlay('🎒 開局裝備：' + (picks.length ? '挑 ' + picks.map(p => p.item).join('、') : '沒有值得挑的'));
+      // 一樣一樣按「＋」：從最上面往下找到那一列
+      let left = hd.left;
+      for (const p of picks) {
+        if (!S.autoPlay) break;
+        await gameScroll(cx, cy, -40); await sleep(350);
+        let clicked = false;
+        for (let pass = 0; pass < 10 && !clicked; pass++) {
+          bmp = await snap();
+          if (!bmp) break;
+          let rows;
+          try { rows = await gearRows(bmp, lay); } finally { bmp.close(); }
+          const r = rows.find(x => (p.id && x.id === p.id) || x.name === p.name);
+          if (!r) { await gameScroll(cx, cy, 4); await sleep(400); continue; }
+          // 按「＋」，確認剩餘點數真的減少（沒反應就再按一次）
+          for (let tries = 0; tries < 2 && !clicked; tries++) {
+            await gameClick(r.plus.x, r.plus.y); await sleep(500);
+            const b2 = await snap();
+            if (!b2) break;
+            let h2;
+            try { h2 = await gearHeader(b2, lay); } finally { b2.close(); }
+            if (h2.left == null || h2.left < left) { clicked = true; if (h2.left != null) left = h2.left; }
+          }
+          if (!clicked) break;
+        }
+        if (clicked) { gearLog.push(p.item); if (p.id) gearHave[p.id] = (gearHave[p.id] || 0) + 1; }
+      }
+      // 按「完成」
+      bmp = await snap();
+      if (bmp) {
+        try { hd = await gearHeader(bmp, lay); } finally { bmp.close(); }
+        if (S.autoPlay && hd.done) { await gameClick(hd.done.x, hd.done.y); await sleep(600); }
+      }
+      showPlay('🎒 開局裝備挑好了：' + (gearLog.length ? gearLog.join('、') : '（沒挑）') + '。' + (S.autoLoop !== false ? '接著按「準備好了」' : '按「準備好了」就開始（這一步留給你）'));
+    } catch (e) {
+      showPlay('🎒 開局裝備失敗：' + String((e && e.message) || e));
+    } finally { busy = false; if (--hideHold === 0) host.style.visibility = ''; }
+  }
+
+  // 依背包狀態幫商品排優先度（lib/shop.js）
+  function shopAdvice(sh) {
+    const H = globalThis.HulinShop;
+    if (!H || !H.ready) return Object.assign({}, sh, { ranked: [], plan: [], note: '物品資料庫還沒載入' });
+    // 名字常有不同認法（「浣全法克」「浣全法朮」）：相似就算同一個角色的背包
+    const known = S.inv && (S.invFor === (S.charName || '') || similarName(S.invFor, S.charName)) ? S.inv : null;
+    const inv = JSON.parse(JSON.stringify(known || { equip: {}, bag: {} }));
+    // 沒讀到背包時：至少把這一局自動買過的東西算進去（不然繩子這種「一個就夠」的會一直買）
+    if (!known) for (const [id, n] of Object.entries(S.bought || {})) inv.bag[id] = (inv.bag[id] || 0) + n;
+    if (sh.coins != null) inv.coins = sh.coins;
+    if (sh.cap != null) { inv.used = sh.used; inv.cap = sh.cap; }
+    const list = sh.cards.map(c => {
+      const f = c.id ? { id: c.id } : H.findItem(c.name, 0.5, c.desc);
+      return { name: c.name, id: f ? f.id : undefined, price: c.price, canBuy: !c.cant && (inv.coins == null || c.price <= inv.coins), card: c };
+    });
+    const ranked = H.rank(inv, list, { build: S.build, attrs: charAttrs() });
+    const plan = H.plan(inv, list, { min: 3, build: S.build, attrs: charAttrs() });
+    return Object.assign({}, sh, { ranked, plan, invKnown: !!known, inv });
+  }
+
+  // ---------- 自動點選 ----------
+  // 同一個畫面只點一次：用「畫面類型＋標題＋選項＋最後兩行劇情」當簽名（商店再加上硬幣與商品）
+  const sigOf = r => [r.kind, r.header, (r.rows || []).map(o => o.title).join('/'), (r.story || []).slice(-2).join('/'),
+    r.shop ? r.shop.coins + ':' + r.shop.cards.map(c => c.name + c.price).join(',') : ''].join('|');
+
+  function pickTarget(r) {
+    const opts = r.options || [], rows = r.rows || [];
+    let o = null, why = '';
+    if (r.kind === 'choice') o = opts[r.best >= 0 ? r.best : (r.top != null ? r.top : 0)];
+    else if (r.kind === 'vote') o = opts[r.best >= 0 ? r.best : 0];
+    else if (r.kind === 'combat') {
+      let i = r.best;
+      if (i < 0) i = opts.findIndex(x => x.ctype === 'attack');
+      if (i < 0) i = opts.findIndex(x => /^攻擊/.test(x.title));
+      // 戰鬥紀錄混進選項列（「命中！…造成 1 傷害」）：不要點它
+      if (i < 0) i = opts.findIndex(x => x.ctype !== 'noise');
+      o = i >= 0 ? opts[i] : null;
+      if (!o) why = '戰鬥選單讀不到可以點的行動';
+    } else if (r.kind === 'continue') o = rows.find(x => /續/.test(x.title.slice(0, 3))) || rows[rows.length - 1];
+    else if (r.kind === 'shop') {
+      const sh = r.shop;
+      if (sh && sh.cards.length) {
+        // 依背包狀態算出來的購買清單：一次買一樣，買完重新讀畫面再決定下一樣
+        const p = S.autoBuy !== false && sh.plan.find(x => x.card && x.canBuy !== false && shopFails[x.item] !== true);
+        if (p) return { x: p.card.x, y: p.card.y, title: `買「${p.item}」（${p.price} 硬幣，優先度 ${p.score}）`, buy: { id: p.id, price: p.price, coins: sh.coins, item: p.item } };
+        if (sh.done) return { x: sh.done.x, y: sh.done.y, title: '買好了，繼續探索' + (sh.plan.length ? '' : '（沒有值得買的）') };
+        why = '找不到「買好了」按鈕';
+      }
+      if (!o) o = rows.find(x => /繼續探索|買好了|離開|不買/.test(x.title));
+      // 商店視窗被收起來了：先打開（還沒逛過才開）
+      const open = rows.find(x => /打開商店|逛商店/.test(x.title));
+      if (open && !(sh && sh.cards.length) && shopVisit !== shopFinished) o = open;
+      if (!o) why = why || '商店請自己決定要買什麼';
+    }
+    else why = '看不到選項';
+    if (!o) return { why: why || '找不到可以點的選項' };
+    if (o.y == null) return { why: '不知道選項的位置' };
+    return { x: o.x, y: o.y, title: o.title, ctype: r.kind === 'combat' ? o.ctype : null, skill: r.kind === 'combat' && o.ctype === 'skill' && o.skill ? o.skill.key : null };
+  }
+
+  function cancelPending() { if (pending) { clearTimeout(pending.timer); clearInterval(pending.tick); pending = null; } }
+
+  function maybePlay() {
+    if (!S.autoPlay || !lastRes) { cancelPending(); if (/^🤖/.test(playMsg)) showPlay(''); return; }
+    const t = pickTarget(lastRes);
+    const sig = sigOf(lastRes);
+    if (!t.title) { cancelPending(); showPlay('🤖 這個畫面不自動點：' + t.why); return; }
+    if (sig === lastClickSig) {
+      if (lastRes.kind !== 'vote' && !clickRetried && Date.now() - lastClickAt > 12000) {
+        clickRetried = true; lastClickSig = null; // 可能沒點到：再點一次
+      } else { showPlay(`🤖 已點「${t.title}」，等畫面變化（如果一直沒反應，請自己點一下）`); return; }
+    }
+    if (pending && pending.sig === sig) return;
+    cancelPending();
+    const delay = Math.max(0, Number(S.playDelay) || 0) * 1000;
+    const end = Date.now() + delay;
+    const label = () => showPlay(`🤖 ${Math.max(0, (end - Date.now()) / 1000).toFixed(1)} 秒後點：${t.title}（按「提示」就不點）`);
+    pending = { sig, t };
+    label();
+    pending.tick = setInterval(label, 250);
+    pending.timer = setTimeout(async () => {
+      const p = pending; cancelPending();
+      if (!S.autoPlay || !p || !lastRes || sigOf(lastRes) !== p.sig) return; // 畫面已經變了
+      if (lastClickSig !== null || !clickRetried) clickRetried = false;
+      lastClickSig = p.sig; lastClickAt = Date.now();
+      showPlay(`🤖 已點：${p.t.title}`);
+      logEvent('pick', p.t.title);
+      if (p.t.skill) skillUse[p.t.skill] = (skillUse[p.t.skill] || 0) + 1;
+      // 技能清單：按了「返回」或已經開過兩次 → 這場不再開（避免「技能→返回→技能」一直循環）
+      if (p.t.ctype === 'skillmenu' && ++skillMenuOpens >= 2) skillMenuShut = true;
+      if (p.t.ctype === 'back') skillMenuShut = true;
+      if (p.t.buy) {
+        // 同一樣東西點了兩次硬幣都沒變（可能讀錯價格或按鈕位置）→ 這次逛商店不再試它
+        if (lastBuy && lastBuy.item === p.t.buy.item) shopFails[p.t.buy.item] = true;
+        lastBuy = Object.assign({ at: Date.now() }, p.t.buy);
+      }
+      if (/^買好了/.test(p.t.title)) shopFinished = shopVisit;
+      await gameClick(p.t.x, p.t.y);
+    }, delay);
+  }
+
+  // 「開局裝備　剩 3/8 點」（「剩」常讀錯，直接找「數字/數字」）
+  // 也要認得建角色一開始的按鈕「挑選開局裝備（還剩 8 點）」
+  const GEAR_LEFT = /開局裝備.{0,6}?(\d+)\s*(?:[\/／]\s*\d+|[點黑貼])/;
+  function afterAnalysis() {
+    if (checkDanger()) return;
+    if (checkNeeds()) return;
+    if (checkCraft()) return;
+    const headText = lastRaw && Array.isArray(lastRaw.header) ? lastRaw.header.map(l => l.text).join(' ') : '';
+    // 在遊戲裡：看得到選項／投票／戰鬥／繼續（大廳、商店、結算畫面不算）；標題的「Level N」只是輔助
+    const playKinds = ['choice', 'vote', 'combat', 'continue'];
+    const inGame = !gearOpen && lastRes && (playKinds.includes(lastRes.kind) || ((lastRes.level || /Level\s*\d/i.test(headText)) && lastRes.kind !== 'unknown' && lastRes.kind !== 'shop'));
+    // 名字常有不同認法（「完全法克」「完全法克Lv1l」）：相似就算同一個角色，不重讀；讀失敗了 2 分鐘後再試一次，最多兩次
+    // 提示模式不自動開背包：缺角色屬性時顯示「需要同步」按鈕，玩家按了才開（全自動才自動讀）
+    if (S.autoPlay || !S.autoSheet || !S.charName || similarName(S.sheetFor, S.charName)) setSync(false);
+    else if (inGame) setSync(true);
+    if (S.autoPlay && S.autoSheet && inGame && S.charName && !similarName(S.sheetFor, S.charName)) {
+      if (!similarName(sheetTried, S.charName)) { sheetTried = S.charName; sheetTries = 0; }
+      // 不管名字怎麼認、有沒有回大廳：10 分鐘內最多自動開兩次背包
+      // （名字誤讀、畫面上出現「準備好了」都會把上面的次數歸零，曾造成提示模式一直翻背包）
+      sheetAutoAts = sheetAutoAts.filter(t => Date.now() - t < 600000);
+      if (sheetTries < 2 && sheetAutoAts.length < 2 && Date.now() - sheetFailAt > 120000) {
+        sheetTries++;
+        sheetAutoAts.push(Date.now());
+        readSheetNow(false);
+        return;
+      }
+    }
+    // 建角色的「開局裝備」：清單開著就自動挑；還沒開就先按「挑選開局裝備（還剩 N 點）」。每次建角色只做一輪
+    if (lastRes && lastRes.level) { gearRounds = 0; gearHave = {}; }   // 真的進到樓層才算這輪建角色結束
+    // 清單開著、但已經挑過兩輪：直接按「完成」關掉（不然會卡在清單裡）
+    if (S.autoPlay && gearOpen && gearRounds >= 2) { closeGearPicker(); return; }
+    if (S.autoPlay && S.autoBuy !== false && gearRounds < 2 && lastRaw && Array.isArray(lastRaw.main) && !(lastRes && lastRes.shop)) {
+      const ml = lastRaw.main;
+      if (gearOpen) { gearRounds++; gearLog = []; autoStartGear(); return; }
+      const gl = ml.find(l => GEAR_LEFT.test(l.text));
+      if (gl && Number(gl.text.match(GEAR_LEFT)[1]) > 0 && Date.now() - lastClickAt > 5000) {
+        lastClickAt = Date.now();
+        openGearPicker();
+        return;
+      }
+    }
+    // 進商店：先開背包看身上有什麼（每次逛商店讀一次），再依背包狀態決定買什麼
+    if (S.autoPlay && S.autoBuy !== false && lastRes && lastRes.shop && invVisit !== shopVisit) {
+      invVisit = shopVisit;
+      readInvNow('逛商店前先看背包').then(inv => { if (inv) analyzeNow(true); });
+      return;
+    }
+    // 剛買了裝備：離開商店、回到一般選項時開背包，把它穿到空著的欄位
+    if (S.autoPlay && S.autoBuy !== false && equipPending && lastRes && !lastRes.shop && (lastRes.kind === 'choice' || lastRes.kind === 'continue')) {
+      equipPending = false;
+      readInvNow('穿上剛買的裝備').then(inv => { if (inv) analyzeNow(true); });
+      return;
+    }
+    // 全自動＋連續玩：在大廳就準備好、開始下一局
+    const mainAll = lastRaw && Array.isArray(lastRaw.main) ? lastRaw.main.map(l => l.text).join(' ') : '';
+    // （大廳的讀取範圍只看得到下半部：屬性、開局裝備、「準備好了」；開局裝備還有點數沒花完就先等它挑）
+    const gearLeft = Number((mainAll.match(GEAR_LEFT) || [])[1] || 0);
+    if (S.autoPlay && S.autoLoop !== false && !gearOpen && /開局裝備/.test(mainAll) && /快速配點|永久能力|點數用完|記憶商店/.test(mainAll) &&
+        !(gearLeft > 0 && S.autoBuy !== false && gearRounds < 2)) { lobbyStep(); return; }
+    // 「內容警告」對話框（原始版／簡化版，選過會記住）：蓋在選項上，不處理就一直點不到底下的選項 → 選「簡化版」
+    // （按鈕字常讀錯：「原娩版　簡人版」；「簡化版」按鈕很寬，約在畫布寬 50%～74%，直接點 62%）
+    const warnLine = S.autoPlay && lastRaw && Array.isArray(lastRaw.main) && lastRaw.main.find(l => /簡\S?版|\S化版/.test(l.text) || /原\S版.*\S{1,2}版/.test(l.text));
+    if (warnLine && Date.now() - lastClickAt > 4000) {
+      lastClickAt = Date.now();
+      showPlay('🤖 內容警告：選「簡化版」（之後同類樓層都用這個；遊戲設定裡可以改）');
+      const C = layout().canvas;
+      gameClick(C.x + 0.62 * C.w, warnLine.y);
+      return;
+    }
+    if (warnLine) return;
+    // 看不到選項時，可能是過場／結局的多頁文字（按「跳過」）或結算畫面（按「回到大廳」）
+    if (S.autoPlay && lastRes && lastRes.kind === 'unknown') trySkipPages();
+    maybePlay();
+  }
+
+  async function analyzeNow(force) {
+    if (busy) return;
+    if (document.visibilityState !== 'visible') return;
+    busy = true;
+    let fresh = false;
+    if (force === true) setStatus(poolReady ? '分析中…' : '第一次使用：載入文字辨識模型中（約 5～10 秒）…');
+    try {
+      const L = layout();
+      let hide = panelCovers([L.regions.main, L.regions.header, !S.charName || (S.autoPlay && S.dangerPause !== false) ? L.regions.party : null]);   // 危險暫停要量隊伍卡的血條
+      let procForce = !!force;
+      // 面板蓋到讀取範圍時，不要每秒都把面板藏起來截圖（會一閃一閃）：
+      // 先不藏、截一張看「面板以外」的畫面有沒有變；有變而且停下來了，才藏面板正式讀一次
+      if (hide && force !== true) {
+        const q = await captureBitmap(false);
+        if (!q) return;
+        let qh;
+        try { qh = await quickThumb(q, L); } finally { q.close(); }
+        const qd = globalThis.HulinPre.thumbDiff(qh, quickPrev);
+        quickPrev = qh;
+        if (qd >= 2) { quickDirty = true; quickMoving++; }
+        else quickMoving = 0;
+        const softDue = force === 'soft' && Date.now() - hiddenAt > 8000;   // 全自動卡住時：最多每 8 秒藏一次重讀
+        const settled = quickDirty && (qd < 2 || quickMoving > 3);         // 一直在動（動畫）也最多等 3 秒
+        if (!settled && !softDue) return;
+        procForce = true;
+      }
+      if (hide) hiddenAt = Date.now();
+      const bmp = await captureBitmap(hide);
+      if (!bmp) return;
+      let resp, shopRead = null;
+      try {
+        const lay = layout();
+        resp = await globalThis.HulinOcr.process(bmp, lay, { force: procForce, key: 'tab', base: chrome.runtime.getURL('') });
+        if (hide && !resp.skipped) { quickDirty = false; quickMoving = 0; }
+        // 商店（販賣機、收費亭…）：另外讀商品卡片
+        const mt = resp.skipped ? '' : resp.main.map(l => l.text).join(' ');
+        if (/買好了|繼續探索|硬[幣弊]/.test(mt)) shopRead = await readShop(bmp, lay);
+        // 建角色的「開局裝備」視窗：看左上角的視窗標題
+        gearOpen = false;
+        if (!shopRead && /點/.test(mt)) {
+          const t = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.07, x1: 0.35, y0: 0.07, y1: 0.15 }, { base: chrome.runtime.getURL(''), maxLines: 1 });
+          gearOpen = t.some(l => /開局|局裝/.test(l.text));
+        }
+        // 隊伍卡在某些視窗比例下頭像、名字、血條會黏成一行，逐行讀不出名字 → 整塊再讀一次
+        if (!resp.skipped && !Adv.detectName(resp.party) && (!S.charName || nameMiss++ % 10 === 0)) {
+          // 平常是淺色字；戰鬥中輪到你時隊伍卡變金色、字變深色
+          for (const dark of [false, true]) {
+            const txt = await globalThis.HulinOcr.ocrBlock(bmp, lay, lay.regions.party, { base: chrome.runtime.getURL(''), dark });
+            const lines = txt.split(/\n+/).map(t => t.trim()).filter(Boolean).map(text => ({ text, h: 20 }));
+            if (Adv.detectName(lines)) { resp.party = lines; break; }
+          }
+        }
+        // 血條／理智條：面板沒蓋到隊伍卡（或這次有藏面板）才量
+        if (!resp.skipped && (hide || !panelCovers([lay.regions.party]))) {
+          try { readVitals(bmp, lay, resp.party); vitalsErr = ''; } catch (e) { vitalsErr = String((e && e.message) || e); }
+        }
+      } catch (e) {
+        setStatus('OCR 失敗：' + String((e && e.message) || e), 'err');
+        return;
+      } finally { bmp.close(); }
+      poolReady = true;
+      // 選了 PaddleOCR 但載入失敗：說一次原因（已自動改用 Tesseract）
+      const ei = globalThis.HulinOcr.engineInfo();
+      if (ei.want === 'paddle' && ei.error && !engineWarned) { engineWarned = true; showPlay('⚠ 新版文字辨識（PaddleOCR）無法使用，先改用舊版（狀態列會顯示 Tesseract）：' + ei.error); }
+      if (resp.skipped) { if (force) setStatus('畫面還在變化，稍後再試'); return; }
+      lastRaw = resp;
+      updateName(Adv.detectName(resp.party));
+      checkLevel(resp.party);
+      const mainText = resp.main.map(l => l.text).join('\n');
+      // 回到大廳建角色＝新的一局，角色可能換了屬性：清掉舊的，進遊戲後重讀
+      if (/建立角色|特殊技能（選一個）|準備好了/.test(mainText) && (S.sheetFor || Object.keys(S.learned).length || Object.keys(S.bought || {}).length)) {
+        S.learned = {}; S.sheet = null; S.sheetFor = ''; sheetTried = ''; sheetTries = 0; sheetFailAt = 0; S.inv = null; S.bought = {}; save();
+      }
+      // 開場劇情的角色介紹就有六項屬性，讀得到就不用開背包
+      if (S.charName && !similarName(S.sheetFor, S.charName)) {
+        const intro = Adv.parseIntroStats(resp.main, S.charName);
+        if (intro) {
+          S.sheet = intro; S.sheetFor = S.charName; S.learnedFor = S.charName;
+          S.learned = Object.assign({}, S.learned, intro);
+          save();
+          showPlay('📋 從開場介紹讀到屬性：' + STATS.map(k => `${k}${intro[k] >= 0 ? '+' : ''}${intro[k]}`).join(' '));
+          setTimeout(() => { if (/^📋 從開場/.test(playMsg)) showPlay(''); }, 5000);
+        }
+      }
+      lastRes = Adv.analyze(resp.main, resp.header, advCtx());
+      if (['choice', 'shop', 'vote'].includes(lastRes.kind)) { skillUse = {}; skillMenuOpens = 0; skillMenuShut = false; }
+      if (lastRes.kind === 'shop' || shopRead) {
+        if (!inShop) { inShop = true; shopVisit++; shopFails = {}; lastBuy = null; boughtLog = []; }
+        if (shopRead) {
+          // 上一次點「購買」之後硬幣少了＝真的買到了：記進背包
+          if (lastBuy && shopRead.coins != null && lastBuy.coins != null && shopRead.coins < lastBuy.coins) {
+            if (S.inv) { S.inv.bag = S.inv.bag || {}; if (lastBuy.id) S.inv.bag[lastBuy.id] = (S.inv.bag[lastBuy.id] || 0) + 1; }
+            if (lastBuy.id) { S.bought = S.bought || {}; S.bought[lastBuy.id] = (S.bought[lastBuy.id] || 0) + 1; }
+            save();
+            boughtLog.push(lastBuy.item);
+            logEvent('buy', lastBuy.item);
+            const bi = globalThis.HulinShop && globalThis.HulinShop.item(lastBuy.id);
+            if (bi && bi.slot >= 3) equipPending = true;   // 買到裝備：離開商店後開背包穿上
+            lastBuy = null;
+          }
+          lastRes.kind = 'shop';
+          lastRes.shop = shopAdvice(shopRead);
+        }
+      } else if (lastRes.kind !== 'unknown') inShop = false;
+      if (Object.keys(lastRes.learned).length) {
+        const before = JSON.stringify(S.learned);
+        S.learned = Object.assign({}, S.learned, lastRes.learned);
+        if (S.charName) S.learnedFor = S.charName;
+        if (JSON.stringify(S.learned) !== before) save();
+      }
+      // 畫面內容有變＝有進展（卡住偵測用）
+      const msig = mainText.replace(/\s+/g, '').slice(0, 400);
+      if (msig !== lastMainSig) { lastMainSig = msig; lastProgressAt = Date.now(); }
+      trackRun(mainText);
+      const t = new Date();
+      setStatus(`更新於 ${t.toLocaleTimeString('zh-TW', { hour12: false })}（${resp.engine === 'paddle' ? 'PaddleOCR' : 'Tesseract'} ${(resp.ms / 1000).toFixed(1)} 秒，新辨識 ${resp.fresh}/${resp.lines} 行，信心 ${resp.conf}）`);
+      render();
+      fresh = true; lastFreshAt = Date.now();
+    } catch (e) {
+      const m = String((e && e.message) || e);
+      if (/context invalidated/i.test(m)) { setStatus('擴充功能已更新，請重新整理遊戲頁', 'err'); stopLoop(); cancelPending(); }
+      else setStatus('錯誤：' + m, 'err');
+    } finally { busy = false; }
+    if (fresh) afterAnalysis();
+  }
+
+  function startLoop() {
+    stopLoop();
+    if (S.auto && S.visible) timer = setInterval(() => { if (checkStuck()) return; analyzeNow(S.autoPlay && Date.now() - lastFreshAt > 5000 ? 'soft' : false); }, 1000);
+  }
+  function stopLoop() { if (timer) clearInterval(timer); timer = null; }
+
+  // ---------- 自動用道具 ----------
+  let useAt = 0, needN = 0, vitalsErr = '', useFails = 0, invFail = '';
+  // 背包裡有沒有能解決這些需求的消耗品：true／false；還沒讀過背包＝null
+  function hasItemFor(needs) {
+    const H = globalThis.HulinShop;
+    if (!S.inv || !H || !H.ready) return null;
+    return Object.keys(S.inv.bag || {}).some(id => S.inv.bag[id] > 0 && H.item(id) && H.item(id).slot === 0 && needs.some(nd => (H.item(id)[nd] || 0) > 0));
+  }
+  function needList() {
+    if (!vitals || Date.now() - vitals.at > 5000) return [];
+    const out = [], p = v => Math.round(v * 100) + '%';
+    if (vitals.hp != null && vitals.hp * 100 <= S.useHp) out.push(['heal', `HP 約 ${p(vitals.hp)}`]);
+    if (vitals.san != null && vitals.san * 100 <= S.useSan) out.push(['calm', `理智約 ${p(vitals.san)}`]);
+    if (vitals.food != null && vitals.food * 100 <= S.useFood) out.push(['food', `飢餓約 ${p(vitals.food)}`]);
+    if (vitals.water != null && vitals.water * 100 <= S.useWater) out.push(['water', `口渴約 ${p(vitals.water)}`]);
+    return out;
+  }
+  // 全自動、一般選項畫面：數值低就開背包用道具（連兩次量到才算；開過之後 90 秒內不再開；讀不到背包約 1 分鐘後重試，連 3 次失敗改 5 分鐘）
+  // 測試頁用：查看內部狀態
+  window.__hulinDbg = () => ({ invFail, useFails, vitals, vitalsErr, barGeom: S.barGeom, needN, useAt, kind: lastRes && lastRes.kind, needs: needList(), autoPlay: S.autoPlay, autoUse: S.autoUse, useFood: S.useFood, inv: !!S.inv, busy, gearOpen });
+  window.__hulinUseNow = () => useItemsNow(['food', 'water'], '測試');
+  function checkNeeds() {
+    // 連續低的次數在量血條時就算（readVitals），不受中間過場畫面影響
+    if (!S.autoPlay || S.autoUse === false || !lastRes || !['choice', 'continue'].includes(lastRes.kind) || gearOpen) return false;
+    const ns = needList();
+    if (!ns.length || needN < 2 || Date.now() - useAt < 90000) return false;
+    const has = hasItemFor(ns.map(x => x[0]));
+    if (has === false) return false;
+    if (has === null && useFails >= 3 && Date.now() - useAt < 300000) return false;   // 連續讀不到背包 3 次：改成 5 分鐘試一次
+    needN = 0;
+    useItemsNow(ns.map(x => x[0]), ns.map(x => x[1]).join('、')).then(() => analyzeNow(true));
+    return true;
+  }
+  async function useItemsNow(needs, why) {
+    useAt = Date.now();
+    if (busy) { await sleep(300); if (busy) return false; }
+    busy = true;
+    cancelPending();
+    let inv = null;
+    try {
+      showPlay(`🎒 ${why}：打開背包找道具…`);
+      await gameKey('b', 'KeyB', 66);
+      await sleep(900);
+      await withPanelHidden(async () => {
+        for (let attempt = 0; attempt < 2 && !inv; attempt++) {
+          if (attempt) await sleep(600);
+          inv = await readInvWhileOpen({ use: needs });
+        }
+      });
+      let open = !!inv;
+      if (!inv) { const bmp = await captureBitmap(true); if (bmp) { try { open = !!globalThis.HulinOcr.findSheetRegion(bmp, layout()); } finally { bmp.close(); } } }
+      if (open) { await gameKey('b', 'KeyB', 66); await sleep(600); }
+      if (inv) {
+        const u = inv.used || [];
+        storeInv(inv);
+        if (u.length) { showPlay(`🎒 ${why}：用了 ${u.join('、')}`); logEvent('use', `${why} → ${u.join('、')}`); }
+        else showPlay(`🎒 ${why}：背包裡沒有能用的道具`);
+      } else { useFails++; useAt = Date.now() - 30000; showPlay('🎒 讀不到背包內容，等一下再試'); }   // 約 1 分鐘後重試
+      if (inv) useFails = 0;
+    } catch (e) {
+      showPlay('🎒 用道具失敗：' + String((e && e.message) || e));
+    } finally { busy = false; }
+    return !!(inv && inv.used && inv.used.length);
+  }
+
+  // ---------- 自動合成 ----------
+  // 背包內容知道、而且有湊得齊又划算的配方 → 按 C 開工作台，一樣一樣「放上去」→「拼拼看」→ 按 C 關掉
+  let craftAt = 0;
+  function checkCraft() {
+    if (!S.autoPlay || S.autoCraft === false || !lastRes || lastRes.kind !== 'choice' || gearOpen || busy) return false;
+    const H = globalThis.HulinShop;
+    if (!S.inv || !H || !H.ready || Date.now() - craftAt < 120000) return false;
+    const pl = H.craftPlan(S.inv).filter(c => c.auto);
+    if (!pl.length) return false;
+    craftAt = Date.now();
+    craftNow(pl.slice(0, 2)).then(() => analyzeNow(true));
+    return true;
+  }
+  // 工作台左邊的物品清單：每一列＝{ y0, y1, id, name }；「放上去」鍵在清單框右邊外面一點
+  async function craftRows(lay) {
+    const O = globalThis.HulinOcr, H = globalThis.HulinShop, base = chrome.runtime.getURL('');
+    const bmp = await captureBitmap(true);
+    if (!bmp) return null;
+    try {
+      if (!craftScreen(await craftHead(bmp, lay))) return { notCraft: true };   // 安全：不是工作台就不要亂點（背包同位置是「丟掉」）
+      // 整塊清單一次讀：每一列＝名稱一行＋緊貼在下面的說明一行（底色會因滑鼠停留變色，不靠底色分列）
+      const C = lay.canvas;
+      const all = await O.ocrRegion(bmp, lay, { x0: 0.08, x1: 0.53, y0: 0.15, y1: 0.98 }, { base, maxLines: 40 });
+      const bagHead = all.find(l => /背包裡|包裡\s*\d/.test(l.text));
+      const lines = all.filter(l => !/手上的武器|背包裡|包裡\s*\d/.test(l.text)).sort((a, b) => a.y - b.y);
+      const handIds = S.inv && S.inv.equip ? ['右手', '左手'].map(k => S.inv.equip[k]).filter(Boolean) : [];
+      const rows = [];
+      for (let k = 0; k < lines.length; k++) {
+        const l = lines[k], nx = lines[k + 1];
+        const pair = nx && nx.y - l.y <= 24;
+        const name = l.text.replace(/^[^㐀-鿿\[［]*/, '');
+        const desc = pair ? nx.text : '';
+        if (pair) k++;
+        const nm = await ocrItemName(bmp, lay, { x0: 0.1, x1: 0.4, y0: (l.y - 11 - C.y) / C.h, y1: (l.y + 10 - C.y) / C.h }, desc, [name]);
+        let f = nm.id ? nm : H.findItem(name, 0.5, desc);
+        // 手上的武器那一列：「[右手] 平底鍋（耐久 20/20）」
+        if (!f && /右手|左手|手\]/.test(name)) f = H.findItem(name.replace(/^.*?[\]］]\s*/, ''), 0.5, desc);
+        // 「背包裡」標題上面＝手上的武器（名稱常讀不出來）：用已知的手上武器
+        if (!f && bagHead && l.y < bagHead.y && handIds.length) f = { id: handIds[0] };
+        rows.push({ cy: (l.y + (pair ? 8 : 0) - C.y) / C.h, id: f ? f.id : null, text: name, bx: 0.559 });
+      }
+      return rows;
+    } finally { bmp.close(); }
+  }
+  // 右上「工作台」字樣＝合成畫面開著
+  async function craftHead(bmp, lay) {
+    const ls = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.62, x1: 0.93, y0: 0.14, y1: 0.24 }, { base: chrome.runtime.getURL(''), maxLines: 2 });
+    return ls.map(l => l.text).join(' ');
+  }
+  const craftScreen = t => /工作|作台/.test(t || '');
+  // 按 B 開背包 → 捲到最下面 → 按「合成…」→ 確認是工作台
+  async function openCraft(lay) {
+    const O = globalThis.HulinOcr, base = chrome.runtime.getURL(''), C = lay.canvas;
+    await gameKey('b', 'KeyB', 66);
+    let ok = false;
+    for (let t = 0; t < 8 && !ok; t++) {
+      await sleep(500);
+      const bmp = await captureBitmap(true);
+      if (!bmp) continue;
+      try { const col = invColumn(bmp, lay); ok = !!(col && col.rows.length >= 4); } finally { bmp.close(); }
+    }
+    if (!ok) { craftLog.push('背包沒打開'); return false; }
+    // 捲到最下面，找「背包裡 5/15 格　合成…　給硬幣」那一行（「合成…」小字常讀成「合威」）；剛打開時捲不動，多試幾次
+    let bmp = null, y = null;
+    for (let t = 0; t < 4 && y == null; t++) {
+      await gameScroll(C.x + 0.65 * C.w, C.y + 0.6 * C.h, 40);
+      await sleep(600);
+      bmp = await captureBitmap(true);
+      if (!bmp) continue;
+      try {
+        const ls = await O.ocrRegion(bmp, lay, { x0: 0.38, x1: 0.93, y0: 0.12, y1: 0.95 }, { base, maxLines: 40 });
+        const b = ls.find(l => /背包裡|包裡\s*\d|合[成威戚咸]\s*[…~.。]/.test(l.text) && !/工作/.test(l.text));
+        if (b) y = b.y;
+      } finally { bmp.close(); }
+    }
+    if (y == null) { craftLog.push('找不到「合成…」鍵'); return false; }
+    await gameClick(C.x + 0.8275 * C.w, y);
+    await sleep(1200);
+    bmp = await captureBitmap(true);
+    if (!bmp) return false;
+    try { const h = await craftHead(bmp, lay); if (!craftScreen(h)) craftLog.push('按了「合成…」但沒看到工作台：' + h); return craftScreen(h); } finally { bmp.close(); }
+  }
+  async function craftOne(c, lay) {
+    const O = globalThis.HulinOcr, H = globalThis.HulinShop, base = chrome.runtime.getURL(''), C = lay.canvas;
+    const nm = i => itemName(i);
+    for (const id of c.put) {
+      let rows = null, row = null;
+      for (let t = 0; t < 4 && !row; t++) {           // 剛放上去畫面會重畫：讀不到就等一下再讀
+        if (t) await sleep(600);
+        rows = await craftRows(lay);
+        if (rows && rows.notCraft) { if (t >= 2) { craftLog.push('不在工作台畫面'); return false; } continue; }
+        row = rows && rows.find && rows.find(r => r.id === id);
+      }
+      if (!row) { craftLog.push(`找不到「${nm(id)}」：` + (rows || []).map(r => r.text).join('/')); return false; }
+      await gameClick(C.x + row.bx * C.w, C.y + row.cy * C.h);
+      await sleep(700);
+    }
+    // 「拼拼看」：右邊工作台底下（讀字確認位置）
+    let bmp = await captureBitmap(true), y = null;
+    if (!bmp) return false;
+    try {
+      const ls = await O.ocrRegion(bmp, lay, { x0: 0.62, x1: 0.93, y0: 0.35, y1: 0.7 }, { base, maxLines: 8 });
+      // 按鈕那一行（上面的提示「準備好了就按『拼拼看』」也有「拼」字，要排除）
+      const b = ls.filter(l => /拼/.test(l.text) && !/按|準備|就|放/.test(l.text)).pop();
+      if (b) y = b.y;
+    } finally { bmp.close(); }
+    if (y == null) { craftLog.push('找不到「拼拼看」'); return false; }
+    await gameClick(C.x + 0.7275 * C.w, y);
+    await sleep(1200);
+    bmp = await captureBitmap(true);
+    let res = '';
+    if (bmp) {
+      try {
+        // 「剛剛的結果」下面那幾行（工作台放滿時位置會往下移，所以從標題往下找）
+        const ls = await O.ocrRegion(bmp, lay, { x0: 0.62, x1: 0.93, y0: 0.45, y1: 0.75 }, { base, maxLines: 10 });
+        const hi = ls.findIndex(l => /剛.?的結果|的結果/.test(l.text));
+        res = (hi >= 0 ? ls.slice(hi + 1, hi + 4) : ls.slice(0, 3)).map(l => l.text).join(' ');   // 「…用火慢慢把杏仁水溫熱。」「得到「熱杏仁水」」
+      } finally { bmp.close(); }
+    }
+    craftLog.push(`${c.why} → ${res}`);
+    const outName = nm(c.out);
+    if (res && /得到|做出|成功|完成/.test(res) && !/還沒有|拼不起來|不行|失敗/.test(res)) return true;
+    // 沒成功：把東西拿回來
+    if (y != null) { await gameClick(C.x + 0.8625 * C.w, y); await sleep(500); }
+    return false;
+  }
+  let craftLog = [];
+  async function craftNow(plans) {
+    if (busy) { await sleep(300); if (busy) return false; }
+    busy = true;
+    cancelPending();
+    craftLog = [];
+    const made = [];
+    try {
+      showPlay('🛠 合成：' + plans.map(c => c.why).join('；'));
+      const lay = layout();
+      await withPanelHidden(async () => {
+        if (!(await openCraft(lay))) { craftLog.push('打不開工作台'); return; }
+        for (const c of plans) { if (await craftOne(c, lay)) made.push(c); else break; }
+        // 「關閉（C）」→ 回到遊戲；如果停在背包就再按 B 關掉
+        await gameKey('c', 'KeyC', 67);
+        await sleep(800);
+        const bmp = await captureBitmap(true);
+        let open = false;
+        if (bmp) { try { open = !!globalThis.HulinOcr.findSheetRegion(bmp, lay) || craftScreen(await craftHead(bmp, lay)); } finally { bmp.close(); } }
+        if (open) { await gameKey('b', 'KeyB', 66); await sleep(600); }
+      });
+    } catch (e) {
+      showPlay('🛠 合成失敗：' + String((e && e.message) || e));
+    } finally { busy = false; }
+    if (made.length) {
+      const inv = S.inv;
+      if (inv) {
+        inv.bag = inv.bag || {};
+        for (const c of made) {
+          for (const i of c.put) if (!c.tools.includes(i)) { if (inv.bag[i]) inv.bag[i]--; else for (const k of ['右手', '左手']) if (inv.equip && inv.equip[k] === i) { inv.equip[k] = null; break; } }
+          inv.bag[c.out] = (inv.bag[c.out] || 0) + c.n;
+          const o = globalThis.HulinShop.item(c.out);
+          if (o && o.slot >= 3) equipPending = true;     // 做出裝備：之後開背包穿上
+        }
+        save();
+      }
+      const txt = made.map(c => itemName(c.out) + (c.n > 1 ? '×' + c.n : '')).join('、');
+      showPlay('🛠 合成了：' + txt);
+      logEvent('craft', made.map(c => c.why).join('；'));
+    } else showPlay('🛠 這次沒合成成功' + (craftLog.length ? '（' + craftLog[craftLog.length - 1].slice(0, 60) + '）' : ''));
+    return made.length > 0;
+  }
+
+  // ---------- 危險暫停 ----------
+  // 隊伍卡的紅條＝HP、藍條＝理智：量長度（條上的「9/19」字太小，OCR 讀不出來）
+  function readVitals(bmp, lay, party) {
+    const C = lay.canvas, k = bmp.width / innerWidth, r = lay.regions.party;
+    const x0 = Math.round((C.x + r.x0 * C.w) * k), y0 = Math.round((C.y + r.y0 * C.h) * k);
+    const w = Math.max(8, Math.min(bmp.width - x0, Math.round((r.x1 - r.x0) * C.w * k))), h = Math.max(8, Math.min(bmp.height - y0, Math.round((r.y1 - r.y0) * C.h * k)));
+    const c = new OffscreenCanvas(w, h), g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(bmp, x0, y0, w, h, 0, 0, w, h);
+    const id = g.getImageData(0, 0, w, h);
+    const cards = globalThis.HulinPre.partyBars({ data: id.data, width: w, height: h }, S.barGeom);
+    if (!cards.length) return;
+    // 多人時有好幾張卡：挑「（你）」那一行下面最近的一張
+    let card = cards[0];
+    const you = (party || []).find(l => /[（(][^）)]{0,2}你/.test(l.text) && l.y != null);
+    if (you && cards.length > 1) {
+      const yy = you.y * k - y0;
+      card = cards.filter(cd => cd.y >= yy - 4).sort((a, b) => a.y - b.y)[0] || card;
+    }
+    if (card.hpL != null && (!S.barGeom || Math.abs(S.barGeom.hpL - card.hpL) > 0.005 || Math.abs(S.barGeom.sanL - card.sanL) > 0.005)) {
+      S.barGeom = { hpL: card.hpL, sanL: card.sanL }; save();
+    }
+    if (card.hp == null && card.san == null) return;
+    vitals = { hp: card.hp, san: card.san, food: card.food, water: card.water, at: Date.now() };
+    needN = needList().length ? needN + 1 : 0;
+  }
+
+  function inGameNow() {
+    const playKinds = ['choice', 'vote', 'combat', 'continue'];
+    return !gearOpen && lastRes && playKinds.includes(lastRes.kind);
+  }
+
+  function pauseAuto(reason) {
+    logEvent('pause', reason);
+    if (curRun) curRun.pauses = (curRun.pauses || 0) + 1;
+    setMode('hint');
+    showPlay(`⏸ 全自動已暫停：${reason}。處理完再按「🤖全自動」繼續`);
+    notify('⏸ 後室小幫手：全自動暫停', reason);
+  }
+
+  // HP／理智太低：連續兩次量到才算（免得一次量錯就停）
+  function checkDanger() {
+    if (!S.autoPlay || S.dangerPause === false || !vitals || Date.now() - vitals.at > 5000 || !inGameNow()) return false;
+    const hp = vitals.hp, san = vitals.san;
+    const lowHp = hp != null && hp * 100 <= S.dangerHp, lowSan = san != null && san * 100 <= S.dangerSan;
+    if (!lowHp && !lowSan) {
+      dangerN = 0;
+      if (dangerAck && (hp == null || hp * 100 > S.dangerHp + 10) && (san == null || san * 100 > S.dangerSan + 10)) dangerAck = null;
+      return false;
+    }
+    if (++dangerN < 2) return false;
+    // 自己按回全自動之後：要比當時再低 15% 才再停
+    if (dangerAck && !((lowHp && dangerAck.hp != null && hp < dangerAck.hp - 0.15) || (lowSan && dangerAck.san != null && san < dangerAck.san - 0.15))) return false;
+    dangerN = 0;
+    // 先試著吃藥／喝杏仁水（一般選項畫面才行；戰鬥中直接暫停）
+    if (S.autoUse !== false && lastRes && (lastRes.kind === 'choice' || lastRes.kind === 'continue') && Date.now() - useAt > 60000) {
+      const nd = [lowHp ? 'heal' : null, lowSan ? 'calm' : null].filter(Boolean);
+      if (hasItemFor(nd) !== false) { useItemsNow(nd, lowHp ? `HP 約 ${Math.round(hp * 100)}%` : `理智約 ${Math.round(san * 100)}%`).then(() => analyzeNow(true)); return true; }
+    }
+    pauseAuto(lowHp ? `HP 只剩約 ${Math.round(hp * 100)}%` : `理智只剩約 ${Math.round(san * 100)}%`);
+    return true;
+  }
+
+  // 畫面很久沒變（點不到、卡在某個視窗）：暫停叫人
+  function checkStuck() {
+    if (!S.autoPlay || S.dangerPause === false || document.visibilityState !== 'visible') { lastProgressAt = Date.now(); return false; }
+    const sec = Math.max(30, Number(S.stuckSec) || 180);
+    if (Date.now() - lastProgressAt < sec * 1000) return false;
+    lastProgressAt = Date.now();
+    pauseAuto(`畫面 ${sec} 秒沒有變化，可能卡住了`);
+    return true;
+  }
+
+  function notify(title, message) {
+    if (S.notify === false) return;
+    try { chrome.runtime.sendMessage({ type: 'notify', title, message }).catch(() => {}); } catch (e) {}
+  }
+
+  // ---------- 掛機紀錄 ----------
+  function saveRuns() {
+    clearTimeout(runSaveT);
+    runSaveT = setTimeout(() => { if (runs.length > 30) runs = runs.slice(-30); chrome.storage.local.set({ hulinRuns: runs }).catch(() => {}); }, 1500);
+  }
+  function logEvent(k, txt) {
+    if (!curRun) return;
+    curRun.ev.push({ t: Date.now(), k, s: String(txt || '').slice(0, 60) });
+    if (curRun.ev.length > 300) curRun.ev.splice(0, curRun.ev.length - 300);
+    if (k === 'buy') curRun.buys.push(String(txt));
+    saveRuns();
+  }
+  function endRun(reason, resultText) {
+    if (!curRun) return;
+    curRun.end = Date.now();
+    curRun.reason = reason;
+    if (resultText) {
+      curRun.result = resultText.slice(0, 160);
+      const m = resultText.match(/走過\s*(\d+)\s*個/);
+      if (m) curRun.layers = Number(m[1]);
+    }
+    saveRuns();
+    const r = curRun; curRun = null;
+    if (S.autoPlay) notify('🏁 後室小幫手：這一局結束了', runLine(r));
+  }
+  // 每次分析後：進到樓層就開新的一局、換樓層就記一筆；回到建角色畫面就結束這一局
+  function trackRun(mainText) {
+    const head = lastRaw && Array.isArray(lastRaw.header) ? lastRaw.header.map(l => l.text).join(' ') : '';
+    if (/建立角色|特殊技能（選一個）|準備好了/.test(mainText)) { if (curRun) endRun('回到大廳'); return; }
+    if (!inGameNow()) return;
+    if (!curRun) {
+      curRun = { start: Date.now(), end: 0, char: S.charName || '', build: S.build || 'solo', floors: [], ev: [], buys: [], pauses: 0 };
+      runs.push(curRun);
+    }
+    if (!curRun.char && S.charName) curRun.char = S.charName;
+    const m = head.match(/Level\s*([\d.]+)\s*[「『]?\s*([^」』\s|｜]{1,12})/i);
+    const fl = m ? `Level ${m[1]}「${m[2].replace(/[」』]$/, '')}」` : (lastRes.level && lastRes.level.name) || '';
+    if (fl && curRun.floors[curRun.floors.length - 1] !== fl) { curRun.floors.push(fl); logEvent('floor', fl); }
+  }
+  const fmtT = t => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  function runLine(r) {
+    const mins = Math.max(1, Math.round(((r.end || Date.now()) - r.start) / 60000));
+    const BN = { solo: '單人求生', support: '多人輔助', combat: '戰鬥' };
+    const last = r.floors[r.floors.length - 1] || '（沒讀到樓層）';
+    return `${fmtT(r.start)}｜${r.char || '?'}（${BN[r.build] || r.build}）｜${mins} 分鐘｜到 ${last}，經過 ${new Set(r.floors).size} 個樓層` +
+      `${r.layers != null ? `（結算：${r.layers} 層）` : ''}｜買 ${r.buys.length} 樣｜暫停 ${r.pauses || 0} 次｜${r.end ? (r.reason || '結束') : '進行中'}`;
+  }
+  function runsHtml() {
+    if (!runs.length) return '<div class="hint">還沒有紀錄。開全自動玩一局就會開始記。</div>';
+    const done = runs.filter(r => r.end), n = done.length;
+    const avgMin = n ? Math.round(done.reduce((a, r) => a + (r.end - r.start), 0) / n / 60000) : 0;
+    const avgFl = n ? (done.reduce((a, r) => a + new Set(r.floors).size, 0) / n).toFixed(1) : 0;
+    let h = `<div class="n">共 ${runs.length} 局${n ? `，完成的平均 ${avgMin} 分鐘、經過 ${avgFl} 個樓層` : ''}</div>`;
+    for (const r of runs.slice(-10).reverse()) {
+      const picks = r.ev.filter(e => e.k === 'pause').map(e => '⏸ ' + e.s);
+      h += `<details class="n"><summary>${esc(runLine(r))}</summary><div class="hint">` +
+        (r.floors.length ? '路線：' + esc(r.floors.join(' → ')) + '<br>' : '') +
+        (r.buys.length ? '買了：' + esc(r.buys.join('、')) + '<br>' : '') +
+        (picks.length ? esc(picks.join('、')) + '<br>' : '') +
+        (r.result ? '結算：' + esc(r.result) : '') + '</div></details>';
+    }
+    h += '<div style="margin-top:4px;display:flex;gap:6px"><button id="copyRuns">複製全部（文字）</button><button id="clrRuns">清除紀錄</button></div>';
+    return h;
+  }
+  function runsText() {
+    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成' };
+    return runs.map(r => runLine(r) + '\n' + r.ev.map(e => `  ${fmtT(e.t)} ${KN[e.k] || e.k}：${e.s}`).join('\n') + (r.result ? '\n  結算：' + r.result : '')).join('\n\n');
+  }
+
+  // ---------- 事件 ----------
+  $('go').onclick = () => analyzeNow(true);
+  function setMode(m) {
+    if (m === 'auto' && S.mode !== 'auto') {
+      // 自己按回全自動：目前的血量／理智就當作「知道了」，之後再明顯變低（-15%）才會再停
+      dangerAck = vitals ? { hp: vitals.hp, san: vitals.san } : null;
+      dangerN = 0; lastProgressAt = Date.now();
+    }
+    S.mode = m; applyModeFlags();
+    lastClickSig = null;
+    save(); applyLayout(); startLoop();
+    if (S.autoPlay) maybePlay(); else { cancelPending(); showPlay(''); }
+    renderOverlay();
+    if (m !== 'off') analyzeNow(true);
+  }
+  $('offOn').onchange = () => setMode($('offOn').checked ? 'off' : 'hint');
+  $('ref').onclick = () => { try { chrome.runtime.sendMessage({ type: 'openRef' }); } catch (e) {} };
+  $('mHint').onclick = () => setMode('hint');
+  $('mAuto').onclick = () => setMode('auto');
+  $('readSheet').onclick = () => readSheetNow(true);
+  $('syncBtn').onclick = () => { setSync(false); readSheetNow(true); };
+  $('readInv').onclick = async () => { const inv = await readInvNow('讀取背包'); $('invTxt').textContent = inv ? invText(S.inv) : '讀不到'; analyzeNow(true); };
+  $('cmp').onclick = () => { S.compact = S.compact === false; save(); applyLayout(); render(); };
+  $('min').onclick = () => { S.collapsed = !S.collapsed; save(); applyLayout(); };
+  $('cfg').onclick = () => { const el = $('set'); const show = el.classList.contains('hidden'); el.classList.toggle('hidden', !show); if (show) renderSettings(); };
+  $('top').oninput = () => { $('topVal').textContent = Math.round($('top').value * 100) + '%'; };
+  $('saveCfg').onclick = () => {
+    const nm = $('charName').value.trim();
+    if (nm !== S.charName) { S.charName = nm; S.learnedFor = nm; }
+    shadow.querySelectorAll('#stats input').forEach(i => { S.stats[i.dataset.st] = i.value.trim() === '' ? '' : Number(i.value); });
+    S.customRules = $('rules').value;
+    S.mainTop = Number($('top').value);
+    S.showRaw = $('raw').checked;
+    S.autoSheet = $('autoSheet').checked;
+    S.autoBuy = $('autoBuy').checked;
+    S.overlay = $('overlayOn').checked;
+    S.compact = $('compactOn').checked;
+    S.autoLoop = $('autoLoop').checked;
+    S.build = $('build').value || 'solo';
+    const eng = $('ocrEngine').value === 'paddle' ? 'paddle' : 'tesseract';
+    // 只有真的換引擎才切（PaddleOCR 失敗退回後，改別的設定不會一直重載；想重試就切回舊版再切新版）
+    if (eng !== S.ocrEngine) { S.ocrEngine = eng; poolReady = false; engineWarned = false; globalThis.HulinOcr.setEngine(S.ocrEngine); }
+    S.playDelay = Math.max(0, Math.min(10, Number($('playDelay').value) || 0));
+    S.dangerPause = $('dangerPause').checked;
+    S.dangerHp = Math.max(0, Math.min(90, Number($('dangerHp').value) || 0));
+    S.dangerSan = Math.max(0, Math.min(90, Number($('dangerSan').value) || 0));
+    S.stuckSec = Math.max(30, Math.min(1800, Number($('stuckSec').value) || 180));
+    S.notify = $('notifyOn').checked;
+    S.autoUse = $('autoUse').checked;
+    S.avoidDecimal = $('avoidDecimal').checked;
+    S.autoCraft = $('autoCraft').checked;
+    S.badLevels = $('badLevels').value.split(/[,，、;；\s]+/).map(x => x.trim()).filter(Boolean);
+    for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) S[k] = Math.max(0, Math.min(95, Number($(k).value) || 0));
+    save(); $('set').classList.add('hidden');
+    if (lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
+    analyzeNow(true);
+  };
+  $('clrLearn').onclick = () => { S.learned = {}; save(); renderSettings(); };
+  $('showRuns').onclick = () => {
+    const box = $('runsBox'), show = box.classList.contains('hidden');
+    box.classList.toggle('hidden', !show);
+    if (!show) return;
+    box.innerHTML = runsHtml();
+    const cp = $('copyRuns'), cl = $('clrRuns');
+    if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(runsText()); cp.textContent = '已複製'; } catch (e) { cp.textContent = '複製失敗'; } };
+    if (cl) cl.onclick = () => { if (!confirm('確定清除所有掛機紀錄？（不能復原）')) return; runs = curRun ? [curRun] : []; saveRuns(); box.innerHTML = runsHtml(); $('runsTxt').textContent = `已記錄 ${runs.length} 局`; };
+  };
+
+  // 拖曳面板
+  (() => {
+    let sx, sy, sr, st, drag = false;
+    $('bar').addEventListener('pointerdown', e => {
+      if (e.target.tagName === 'BUTTON') return;
+      drag = true; sx = e.clientX; sy = e.clientY; sr = S.pos.right; st = S.pos.top;
+      $('bar').setPointerCapture(e.pointerId);
+    });
+    $('bar').addEventListener('pointermove', e => {
+      if (!drag) return;
+      S.pos.right = Math.max(0, Math.min(innerWidth - 120, sr - (e.clientX - sx)));
+      S.pos.top = Math.max(0, Math.min(innerHeight - 40, st + (e.clientY - sy)));
+      applyLayout();
+    });
+    $('bar').addEventListener('pointerup', () => { if (drag) { drag = false; save(); } });
+  })();
+
+  chrome.runtime.onMessage.addListener(msg => {
+    if (msg.type === 'toggle') {
+      // 還沒授權時，按圖示＝授權並分析，不要把面板收起來
+      if (!(S.visible && needGrant)) { S.visible = !S.visible; save(); applyLayout(); startLoop(); }
+      if (S.visible) analyzeNow(true);
+    }
+    if (msg.type === 'analyze-now') { if (!S.visible) { S.visible = true; save(); applyLayout(); startLoop(); } analyzeNow(true); }
+  });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') startLoop(); else stopLoop(); });
+
+  // 本機攻略資料庫（data/guide.json，約 11 MB，解析不到 1 秒）
+  let guideErr = '';
+  async function loadGuide() {
+    const G = globalThis.HulinGuide;
+    if (!G || G.ready) return;
+    try {
+      const resp = await fetch(chrome.runtime.getURL('data/guide.json'));
+      G.load(await resp.json());
+      if (lastRaw) lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx());
+    } catch (e) { guideErr = String((e && e.message) || e); }
+    render();
+  }
+
+  // 除錯用（content script 在獨立環境，網頁本身看不到）
+  globalThis.__hulinDebug = { readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
+
+  // 物品／合成資料庫（data/items.json，商店優先度用）
+  async function loadItems() {
+    const H = globalThis.HulinShop;
+    if (!H || H.ready) return;
+    try { H.load(await (await fetch(chrome.runtime.getURL('data/items.json'))).json()); } catch (e) { console.warn('[後室小幫手] items.json', e); }
+  }
+
+  // 查詢頁資料（data/ref.json）：戰鬥時用怪物前綴詞條、弱點／抗性
+  async function loadRef() {
+    if (globalThis.HulinRef) return;
+    try { const r = await (await fetch(chrome.runtime.getURL('data/ref.json'))).json(); globalThis.HulinRef = { affixes: r.affixes, enemies: r.enemies }; } catch (e) { console.warn('[後室小幫手] ref.json', e); }
+  }
+
+  (async () => {
+    await load();
+    document.documentElement.appendChild(host);
+    applyLayout(); setStatus(statusMsg); render();
+    startLoop();
+    loadGuide();
+    loadItems();
+    loadRef();
+  })();
+})();

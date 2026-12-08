@@ -1,0 +1,5 @@
+PP-OCRv6_small_rec（inference.onnx、dict.json 的字典內容）取自 PaddlePaddle 官方 Hugging Face：
+https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx
+授權：Apache License 2.0（https://www.apache.org/licenses/LICENSE-2.0）
+
+s2t.json 的簡繁對照取自 OpenCC（https://github.com/BYVoid/OpenCC，data/dictionary/STCharacters.txt），授權：Apache License 2.0。

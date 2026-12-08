@@ -1,0 +1,25 @@
+狐霖後室小幫手（Chrome 擴充功能）— Mac 版安裝
+
+【安裝】
+1. 雙擊壓縮檔解壓縮
+2. 打開解壓縮出來的資料夾，雙擊「安裝小幫手.command」
+   - 如果跳出「無法打開／無法驗證開發者」：
+     到「系統設定 → 隱私權與安全性」最下面，按「強制打開」（或「仍要打開」）
+   - 如果跳出「沒有適當的存取權限」，或雙擊沒有反應：
+     打開「終端機」，輸入 bash 再加一個空格，把「安裝小幫手.command」拖進終端機視窗，按 Enter
+3. 照跳出來的視窗做（Chrome 擴充功能頁 → 開發人員模式 → 載入未封裝項目 → ⌘⇧G → ⌘V 貼上資料夾位置）
+
+檔案會放在：~/Library/Application Support/HulinHelper/extension（固定位置，之後更新會直接覆蓋）
+
+【更新】
+下載新版 → 解壓縮 → 再執行一次「安裝小幫手.command」→ 在 Chrome 擴充功能頁按小幫手的 ↻ → 重新整理遊戲頁
+
+【解除安裝】
+在 Chrome 擴充功能頁按小幫手的「移除」，再刪掉 ~/Library/Application Support/HulinHelper 資料夾
+（Finder 按 ⌘⇧G 貼上這個路徑就能找到）
+
+【注意】
+- 只支援 Chrome（Edge 也可以用同樣方式載入，擴充功能頁是 edge://extensions）
+- 快捷鍵 Alt+Q 在 Mac 上是 ⌥Q（Option+Q）
+- Chrome 每次開啟可能會提醒「停用開發人員模式擴充功能」，按關閉就好（不要按停用）
+- 使用說明在 extension/README.md

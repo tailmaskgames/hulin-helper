@@ -1,0 +1,74 @@
+{
+  "manifest_version": 3,
+  "name": "狐霖後室小幫手（OCR 建議）",
+  "version": "0.10.0",
+  "description": "讀取《狐霖的後室 RPG》畫面上的選項，計算檢定成功率，並依本機攻略資料庫（選項結果、去向）與實戰經驗給建議。",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "notifications"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "後室小幫手：顯示／隱藏建議面板",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "analyze-now": {
+      "suggested_key": {
+        "default": "Alt+Q"
+      },
+      "description": "立即分析目前的遊戲畫面"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://hulin-backrooms-rpg.web.app/*"
+      ],
+      "js": [
+        "vendor/tesseract/tesseract.min.js",
+        "lib/preprocess.js",
+        "ocr-engine.js",
+        "lib/kb.js",
+        "lib/guide.js",
+        "lib/shop.js",
+        "lib/advisor.js",
+        "lib/regions.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "vendor/tesseract/*",
+        "vendor/tesseract/core/*",
+        "vendor/tesseract/lang/*",
+        "vendor/ort/*",
+        "vendor/paddle/v6_small/*",
+        "lib/paddle-rec.js",
+        "paddle-worker.js",
+        "data/guide.json",
+        "data/items.json",
+        "data/ref.json"
+      ],
+      "matches": [
+        "https://hulin-backrooms-rpg.web.app/*"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>後室小幫手・查詢</title>
+<style>
+  :root { --bg: #18140c; --panel: #241e11; --line: #4d4220; --ink: #eadfc4; --muted: #a89b78; --gold: #f3d36b; --good: #8fd16a; --bad: #e57a5f; --mid: #e3c25a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.6 "Microsoft JhengHei", "Noto Sans TC", sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: #2b2410; border-bottom: 1px solid var(--line); padding: 10px 18px 0; }
+  h1 { margin: 0 0 6px; font-size: 18px; color: var(--gold); }
+  .tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+  .tabs button { font: inherit; color: var(--ink); background: #3b3214; border: 1px solid var(--line); border-bottom: none; border-radius: 8px 8px 0 0; padding: 6px 14px; cursor: pointer; }
+  .tabs button.on { background: var(--panel); color: var(--gold); font-weight: bold; }
+  .bar { display: flex; gap: 10px; align-items: center; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .bar input[type=search] { flex: 1; min-width: 220px; font: inherit; color: var(--ink); background: #120f08; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+  .bar label { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .count { color: var(--muted); font-size: 12px; }
+  main { padding: 12px 18px 60px; max-width: 1100px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 0 0 10px; }
+  .card h3 { margin: 0 0 4px; font-size: 15px; color: var(--gold); }
+  .meta { color: var(--muted); font-size: 12px; }
+  .step { margin: 6px 0 0 0; padding-left: 10px; border-left: 2px solid var(--line); }
+  .step b { color: var(--ink); }
+  .rec { color: var(--good); }
+  ul { margin: 4px 0; padding-left: 20px; }
+  .tag { display: inline-block; font-size: 12px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--line); margin: 0 4px 2px 0; }
+  .good { color: var(--good); } .bad { color: var(--bad); } .mid { color: var(--mid); }
+  .tag.can { border-color: #6fae4a; color: var(--good); }
+  .tag.miss { border-color: #8a5a3a; color: var(--bad); }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border-bottom: 1px solid var(--line); padding: 5px 8px; text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: normal; font-size: 12px; }
+  .empty { color: var(--muted); padding: 20px 0; }
+  footer { color: var(--muted); font-size: 12px; padding: 0 18px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>📚 後室小幫手・查詢</h1>
+  <nav class="tabs" id="tabs">
+    <button data-t="quests">📜 委託攻略</button>
+    <button data-t="endings">🏁 結局速查</button>
+    <button data-t="affixes">🏷 怪物前綴詞條</button>
+    <button data-t="enemies">⚔ 怪物弱點／抗性</button>
+    <button data-t="recipes">🛠 合成配方</button>
+  </nav>
+</header>
+<div class="bar">
+  <input type="search" id="q" placeholder="搜尋（名稱、樓層、物品…）" autofocus>
+  <label id="optWrap" hidden><input type="checkbox" id="opt"> <span id="optTxt"></span></label>
+  <span class="count" id="count"></span>
+</div>
+<main id="out"><div class="empty">載入中…</div></main>
+<footer id="src"></footer>
+<script src="ref.js"></script>
+</body>
+</html>
