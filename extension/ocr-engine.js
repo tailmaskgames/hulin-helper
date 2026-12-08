@@ -30,6 +30,7 @@
         };
         const first = await make(); // 先建一個，確定能用再建其他的
         const rest = await Promise.all(Array.from({ length: poolSize() - 1 }, make));
+        tessLoaded = true;
         return [first, ...rest];
       })().catch(e => { poolP = null; throw e; });
     }
@@ -39,31 +40,39 @@
   // ---------- 引擎：tesseract（預設）或 paddle（PaddleOCR v6 small，比較準）----------
   // PaddleOCR 在 blob worker 裡跑（paddle-worker.js），載入失敗就記下原因、改用 Tesseract（重新選一次引擎會再試）
   let engine = 'tesseract', paddleP = null, paddleErr = '';
+  let tessLoaded = false, paddleLoaded = false;
+  // 快取世代：換引擎或 PaddleOCR 失敗就 +1。辨識開始時記下世代，結束時世代變了就不寫進快取（避免新引擎的快取混到舊引擎的結果）
+  let gen = 0;
+  function resetCache() { gen++; cache.clear(); }
+  const REC_TIMEOUT = 20000;   // PaddleOCR 單行辨識上限（正常一行 0.1 秒內）
   const activeEngine = () => (engine === 'paddle' && !paddleErr ? 'paddle' : 'tesseract');
   function setEngine(name) {
     const e = name === 'paddle' ? 'paddle' : 'tesseract';
-    if (e !== engine) { engine = e; cache.clear(); }
-    if (e === 'paddle' && paddleErr) { paddleErr = ''; cache.clear(); }
+    if (e !== engine) { engine = e; resetCache(); }
+    if (e === 'paddle' && paddleErr) { paddleErr = ''; resetCache(); }
     if (e === 'tesseract') dropPaddle();   // 不用了就關掉，放掉模型佔的記憶體
   }
-  function engineInfo() { return { engine: activeEngine(), want: engine, error: paddleErr }; }
+  // loaded：目前要用的引擎模型載好了沒（還沒的話第一次辨識要等載入）
+  function engineInfo() { const a = activeEngine(); return { engine: a, want: engine, error: paddleErr, loaded: a === 'paddle' ? paddleLoaded : tessLoaded }; }
   // 關掉所有 PaddleOCR worker（還在等的辨識會直接失敗），下次要用再重新載入
   function dropPaddle() {
     const p = paddleP;
     paddleP = null;
+    paddleLoaded = false;
     if (p) p.then(pool => pool.forEach(w => w.kill()), () => {});
   }
   // 辨識途中出錯：記下原因、關掉 worker、改用 Tesseract
   function paddleFailed(e, what) {
     paddleErr = String((e && e.message) || e);
-    cache.clear();
+    resetCache();
     dropPaddle();
     console.warn(`[後室小幫手] PaddleOCR ${what}，改用 Tesseract：`, e);
   }
 
   function getPaddle(base) {
     if (!paddleP) {
-      paddleP = (async () => {
+      const me = paddleP = (async () => {
+        await null;   // 讓 me 先指定好
         const make = async () => {
           // content script 不能直接 new Worker(擴充功能網址)，跟 Tesseract 一樣用 blob 轉一手
           const url = URL.createObjectURL(new Blob([`importScripts(${JSON.stringify(base + 'paddle-worker.js')});`], { type: 'text/javascript' }));
@@ -73,13 +82,19 @@
           const failAll = err => { for (const p of waiting.values()) p.rej(err); waiting.clear(); };
           w.onmessage = e => { const m = e.data || {}, p = waiting.get(m.id); if (!p) return; waiting.delete(m.id); if (m.ok) p.res(m); else p.rej(new Error(m.error)); };
           w.onerror = e => { e.preventDefault(); failAll(new Error('PaddleOCR worker 錯誤：' + (e.message || '無法執行'))); };
-          const call = (msg, transfer) => new Promise((res, rej) => { const id = ++seq; waiting.set(id, { res, rej }); w.postMessage(Object.assign({ id }, msg), transfer || []); });
+          // timeout：超過就當這次失敗（worker 卡住時不會讓整個分析一直等下去）
+          const call = (msg, transfer, timeout) => new Promise((res, rej) => {
+            const id = ++seq;
+            const t = timeout ? setTimeout(() => { if (waiting.delete(id)) rej(new Error(`單行辨識超過 ${timeout / 1000} 秒沒回應`)); }, timeout) : 0;
+            waiting.set(id, { res: v => { clearTimeout(t); res(v); }, rej: err => { clearTimeout(t); rej(err); } });
+            w.postMessage(Object.assign({ id }, msg), transfer || []);
+          });
           try {
             await Promise.race([call({ type: 'init', base }), new Promise((_, rej) => setTimeout(() => rej(new Error('載入超過 60 秒')), 60000))]);
           } catch (e) { w.terminate(); URL.revokeObjectURL(url); throw e; }
           URL.revokeObjectURL(url);
           return {
-            rec: img => call({ type: 'rec', data: img.data, width: img.width, height: img.height }, [img.data.buffer]),
+            rec: img => call({ type: 'rec', data: img.data, width: img.width, height: img.height }, [img.data.buffer], REC_TIMEOUT),
             kill: () => { failAll(new Error('PaddleOCR 已關閉')); w.terminate(); },
           };
         };
@@ -87,6 +102,7 @@
         const n = ((root.navigator && navigator.hardwareConcurrency) || 4) >= 8 ? 2 : 1;
         // 第二個建不起來（例如記憶體不夠）就只用第一個，不要整個放棄
         const rest = (await Promise.allSettled(Array.from({ length: n - 1 }, make))).filter(r => r.status === 'fulfilled').map(r => r.value);
+        if (paddleP === me) paddleLoaded = true;
         return [first, ...rest];
       })().catch(e => { paddleP = null; throw e; });
     }
@@ -106,6 +122,7 @@
   async function recognizeJobs(jobs, opts) {
     if (activeEngine() === 'paddle') {
       let aborted = false;
+      const g = gen;
       try {
         const pool = await getPaddle(opts.base || '');
         let next = 0;
@@ -114,22 +131,28 @@
           try {
             while (!aborted && next < jobs.length) {
               const j = jobs[next++];
-              const r = await w.rec(j.cimg);
+              // 原色圖在這裡才切（切行時引擎可能還是 Tesseract，途中換成 PaddleOCR 也能辨識）
+              const r = await w.rec(Pre.crop(j.src, ...j.crect));
               if (aborted) return;
-              j.text = r.text; j.conf = r.conf;
+              j.text = r.text; j.conf = r.conf; j.gen = g;
             }
           } catch (e) { aborted = true; throw e; }
         }));
         return pool.length;
       } catch (e) {
         aborted = true;
-        paddleFailed(e, '辨識失敗');
+        // 途中換過引擎（舊 worker 被關掉）不算 PaddleOCR 壞掉，這批直接交給 Tesseract
+        if (g === gen) paddleFailed(e, '辨識失敗');
       }
     }
+    const g = gen;
     const pool = await getPool(opts.base || '', opts);
     await recognizeAll(pool, jobs);
+    for (const j of jobs) j.gen = g;
     return pool.length;
   }
+  // 這一行可以寫進快取嗎：辨識完、而且辨識途中沒換過引擎
+  const cacheable = j => !j.cached && j.gen === gen;
 
   function cropFrom(bmp, rect) {
     const w = Math.max(1, Math.round(rect.w)), h = Math.max(1, Math.round(rect.h));
@@ -190,17 +213,16 @@
     const k = img.width / o.width;
     let bands = Pre.segmentLines(o);
     if (maxLines && bands.length > maxLines) bands = bands.slice(-maxLines); // 選項在最下面，保留下半部
-    const paddle = activeEngine() === 'paddle';
     return bands.map(b => {
       const bi = Pre.bandImage(o, b);
       const key = bandKey(bi);
       const hit = cacheGet(key);
       const pos = toClient ? toClient((b.x0 + Math.min(40, (b.x1 - b.x0) / 2)) * k, ((b.y0 + b.y1) / 2) * k) : null;
       const j = hit ? { h: b.h, key, text: hit.text, conf: hit.conf, cached: true } : { h: b.h, key, img: bi };
-      // PaddleOCR 吃原色圖比較準：同一行、同樣留白，從還沒黑白化的裁切圖切
-      if (!hit && paddle) {
+      // PaddleOCR 吃原色圖比較準：同一行、同樣留白，從還沒黑白化的裁切圖切（記下範圍，辨識時才切）
+      if (!hit) {
         const cx0 = Math.max(0, (b.x0 - 16) * k), cy0 = Math.max(0, (b.y0 - 8) * k);
-        j.cimg = Pre.crop(img, cx0, cy0, (b.x1 + 17) * k - cx0, (b.y1 + 9) * k - cy0);
+        j.src = img; j.crect = [cx0, cy0, (b.x1 + 17) * k - cx0, (b.y1 + 9) * k - cy0];
       }
       if (pos) {
         j.x = Math.round(pos.x); j.y = Math.round(pos.y);
@@ -217,7 +239,7 @@
     const out = [];
     let confSum = 0;
     for (const j of jobs) {
-      if (!j.cached) cacheSet(j.key, { text: j.text, conf: j.conf });
+      if (cacheable(j)) cacheSet(j.key, { text: j.text, conf: j.conf });
       if (j.text) { out.push(j.x != null ? { text: j.text, h: j.h, x: j.x, y: j.y, xl: j.xl, xr: j.xr, yt: j.yt, yb: j.yb } : { text: j.text, h: j.h }); confSum += j.conf; }
     }
     out.conf = out.length ? Math.round(confSum / out.length) : 0;
@@ -380,7 +402,7 @@
     await ready(opts);
     const jobs = prepLines(Pre.blankYellow(img), Math.max(1200, img.width), 30, null);
     await recognizeJobs(jobs.filter(j => !j.cached), opts);
-    for (const j of jobs) if (!j.cached) cacheSet(j.key, { text: j.text, conf: j.conf });
+    for (const j of jobs) if (cacheable(j)) cacheSet(j.key, { text: j.text, conf: j.conf });
     return jobs.filter(j => j.text).map(j => ({ text: j.text, h: j.h, squares: Pre.countSquares(img, j.cy0, j.cy1) }));
   }
 

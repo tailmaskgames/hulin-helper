@@ -37,7 +37,7 @@
   };
   let S = JSON.parse(JSON.stringify(DEFAULTS));
   let busy = false, timer = null, lastRes = null, lastRaw = null, statusMsg = '等待分析…', statusKind = '';
-  let nameCand = null, poolReady = false, engineWarned = false;
+  let nameCand = null, engineWarned = false;
   let pending = null, lastClickSig = null, sheetTried = '', playMsg = '';
   let nameMiss = 0, lastClickAt = 0, clickRetried = false, lastFreshAt = 0;
   let quickPrev = null, quickDirty = true, quickMoving = 0, hiddenAt = 0, sheetFailAt = 0, sheetTries = 0, sheetAutoAts = [];
@@ -1546,7 +1546,7 @@
     if (document.visibilityState !== 'visible') return;
     busy = true;
     let fresh = false;
-    if (force === true) setStatus(poolReady ? '分析中…' : '第一次使用：載入文字辨識模型中（約 5～10 秒）…');
+    if (force === true && globalThis.HulinOcr.engineInfo().loaded) setStatus('分析中…');
     try {
       const L = layout();
       let hide = panelCovers([L.regions.main, L.regions.header, !S.charName || (S.autoPlay && S.dangerPause !== false) ? L.regions.party : null]);   // 危險暫停要量隊伍卡的血條
@@ -1570,10 +1570,18 @@
       if (hide) hiddenAt = Date.now();
       const bmp = await captureBitmap(hide);
       if (!bmp) return;
-      let resp, shopRead = null;
+      let resp, shopRead = null, loadTick = 0;
       try {
         const lay = layout();
-        resp = await globalThis.HulinOcr.process(bmp, lay, { force: procForce, key: 'tab', base: chrome.runtime.getURL('') });
+        // 模型還沒載好（第一次用、或剛換引擎）：狀態列顯示在載哪個、等了幾秒，不然看起來像當掉
+        const ei0 = globalThis.HulinOcr.engineInfo();
+        if (!ei0.loaded) {
+          const t0 = Date.now(), pd = ei0.engine === 'paddle';
+          const tick = () => setStatus(`載入文字辨識模型（${pd ? 'PaddleOCR，約 36 MB' : 'Tesseract'}）…已等 ${Math.round((Date.now() - t0) / 1000)} 秒（通常 ${pd ? '5～20' : '5～10'} 秒，載完就開始分析）`);
+          tick(); loadTick = setInterval(tick, 1000);
+        }
+        try { resp = await globalThis.HulinOcr.process(bmp, lay, { force: procForce, key: 'tab', base: chrome.runtime.getURL('') }); }
+        finally { clearInterval(loadTick); }
         if (hide && !resp.skipped) { quickDirty = false; quickMoving = 0; }
         // 商店（販賣機、收費亭…）：另外讀商品卡片
         const mt = resp.skipped ? '' : resp.main.map(l => l.text).join(' ');
@@ -1601,7 +1609,6 @@
         setStatus('OCR 失敗：' + String((e && e.message) || e), 'err');
         return;
       } finally { bmp.close(); }
-      poolReady = true;
       // 選了 PaddleOCR 但載入失敗：說一次原因（已自動改用 Tesseract）
       const ei = globalThis.HulinOcr.engineInfo();
       if (ei.want === 'paddle' && ei.error && !engineWarned) { engineWarned = true; showPlay('⚠ 新版文字辨識（PaddleOCR）無法使用，先改用舊版（狀態列會顯示 Tesseract）：' + ei.error); }
@@ -2094,7 +2101,7 @@
     S.build = $('build').value || 'solo';
     const eng = $('ocrEngine').value === 'paddle' ? 'paddle' : 'tesseract';
     // 只有真的換引擎才切（PaddleOCR 失敗退回後，改別的設定不會一直重載；想重試就切回舊版再切新版）
-    if (eng !== S.ocrEngine) { S.ocrEngine = eng; poolReady = false; engineWarned = false; globalThis.HulinOcr.setEngine(S.ocrEngine); }
+    if (eng !== S.ocrEngine) { S.ocrEngine = eng; engineWarned = false; globalThis.HulinOcr.setEngine(S.ocrEngine); }
     S.playDelay = Math.max(0, Math.min(10, Number($('playDelay').value) || 0));
     S.dangerPause = $('dangerPause').checked;
     S.dangerHp = Math.max(0, Math.min(90, Number($('dangerHp').value) || 0));
