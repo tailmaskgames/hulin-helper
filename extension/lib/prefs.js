@@ -26,6 +26,7 @@
   function adjust(res, settings) {
     if (!res || !Array.isArray(res.options) || ['combat', 'vote', 'continue', 'shop'].includes(res.kind)) return res;
     const G = root.HulinGuide, R = need('HulinRoute', './route.js'), L = need('HulinLearn', './learn.js');
+    const Sn = root.HulinSeen || null;
     const avoid = (settings.badLevels || []).map(x => String(x).trim()).filter(Boolean);
     // 層號、樓層名稱交給「會去哪一層」比對（advisor 的 destScore 已經扣分）；其他才當關鍵字
     const isLevelName = a => !!(R && R.ready && R.findLevels(a, 1).length);
@@ -82,6 +83,11 @@
 
       // ③ 習慣學習
       o.pkind = optionKind(o);
+      // ④ 實戰紀錄（lib/seen.js）：這個選項以前實際發生過跟攻略不一樣的事
+      if (Sn && settings.seen) {
+        const rec = Sn.lookup(settings.seen, res.guide && res.guide.level ? res.guide.level.id : '', o.title);
+        if (rec) { const sm = Sn.summarize(rec); o.score += sm.score; o.hits.push({ score: sm.score, note: sm.text, src: '實戰', seen: true }); }
+      }
       if (M && L) {
         // 失敗模式的權重（lib/causes.js）：照現在的體力／理智／背包，會重蹈覆轍的選項多扣分
         const env = { vitals: settings.vitals, has: settings.has };

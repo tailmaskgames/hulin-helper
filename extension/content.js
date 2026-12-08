@@ -76,6 +76,34 @@
   const useBoost = () => (LM && S.learnOn !== false && Learn() ? Learn().useBoost(LM) : 0);
   function saveLearn() { clearTimeout(learnSaveT); learnSaveT = setTimeout(() => { if (LM) chrome.storage.local.set({ hulinLearn: LM }).catch(() => {}); }, 1200); }
   const learnM = () => (LM && S.learnOn !== false && Learn() ? LM : null);
+  // 實戰紀錄（lib/seen.js，存在 hulinSeen）：選了之後實際發生的事跟攻略不一樣就記下來。obs＝剛選完、正在等結果的那一筆
+  let SEEN = {}, seenSaveT = null, obs = null;
+  const Seen = () => globalThis.HulinSeen;
+  function saveSeen() { clearTimeout(seenSaveT); seenSaveT = setTimeout(() => chrome.storage.local.set({ hulinSeen: SEEN }).catch(() => {}), 1200); }
+  const levelLabel = () => (lastRes && lastRes.guide && lastRes.guide.level ? lastRes.guide.level.label : '');
+  // 選了第 i 個選項：記下攻略原本的預期，等下一個畫面看實際結果
+  function startObs(i) {
+    const Sn = Seen(), o = lastRes && lastRes.options[i];
+    if (!Sn || !o || !['choice'].includes(lastRes.kind)) return;
+    obs = { title: o.title, lv: curLevelId, lvLabel: levelLabel(), pred: Sn.predOf(o), exit: lastRes.exit ? lastRes.exit.cur : null, sig: sigOf(lastRes), n: 0, t: Date.now() };
+  }
+  // 每次分析完：畫面換了就讀結果；跟預期不一樣（或攻略沒寫）就記一筆
+  function checkObs() {
+    const Sn = Seen();
+    if (!Sn || !obs || !lastRes || sigOf(lastRes) === obs.sig) return;
+    if (Date.now() - obs.t > 120000 || obs.n >= 4) { obs = null; return; }
+    obs.n++;
+    const ctx = { exitBefore: obs.exit, kindNow: lastRes.kind, enemy: lastRes.combat && lastRes.combat.enemy, levelBefore: obs.lvLabel, levelNow: levelLabel() };
+    let out = Sn.parseOutcome(lastRes.story || [], obs.title, ctx);
+    // 直接進戰鬥時，戰鬥畫面上看不到「你決定」那一行
+    if (!out && lastRes.kind === 'combat' && obs.n === 1 && Date.now() - obs.t < 30000) out = { ev: '', fight: true, enemy: ctx.enemy || '', eff: {}, got: [], st: [], to: '' };
+    if (!out) return;
+    if (Sn.isEmpty(out)) { if (lastRes.kind !== 'continue') obs = null; return; }   // 「繼續」畫面可能下一頁才有結果
+    const r = Sn.record(SEEN, obs.lv, obs.title, obs.pred, out);
+    if (r) { saveSeen(); logEvent('seen', `「${String(obs.title).slice(0, 14)}」→ ${r.text}`); if (r.unexpected) showPlay(`📝 記下來了：「${cut(obs.title, 12)}」→ ${r.text}（跟攻略不一樣）`); }
+    else saveSeen();
+    obs = null;
+  }
   // 身上有哪幾類東西（水、食物、回體力、回理智、武器、膠帶、能治的狀態）；沒讀過背包＝不知道
   function learnHas() {
     const L = Learn(), H = globalThis.HulinShop;
@@ -84,7 +112,7 @@
   }
   const learnEnv = () => ({ vitals: vitals || {}, has: learnHas() });
   const advCtx = () => Object.assign({}, S, { vitals, usedSkills: skillUse, skillMenuShut, prevKind: lastRes && lastRes.kind,
-    learn: learnM(), has: learnM() ? learnHas() : null, fleeAt: learnM() ? Learn().fleeAt(LM) : undefined, routeNext: routeNextNow() });
+    seen: SEEN, learn: learnM(), has: learnM() ? learnHas() : null, fleeAt: learnM() ? Learn().fleeAt(LM) : undefined, routeNext: routeNextNow() });
   // 記下這一步選了什麼（一局結束時回頭看）：i＝lastRes.options 的第幾個
   function logStep(i) {
     const L = Learn();
@@ -105,6 +133,7 @@
     globalThis.HulinOcr.setEngine(S.ocrEngine);
     try { const r = await chrome.storage.local.get('hulinRuns'); runs = Array.isArray(r.hulinRuns) ? r.hulinRuns : []; } catch (e) { runs = []; }
     try { const r = await chrome.storage.local.get('hulinLearn'); LM = Learn() ? Learn().fix(r.hulinLearn) : null; } catch (e) { LM = Learn() ? Learn().create() : null; }
+    try { const r = await chrome.storage.local.get('hulinSeen'); SEEN = r.hulinSeen && typeof r.hulinSeen === 'object' ? r.hulinSeen : {}; } catch (e) { SEEN = {}; }
     if (!['main', 'route', 'avoid', 'learn'].includes(S.tab)) S.tab = 'main';
     curRun = runs.length && !runs[runs.length - 1].end ? runs[runs.length - 1] : null;
     // 上次沒正常結束、又已經超過 30 分鐘沒動靜（關掉分頁之類）：算中斷
@@ -583,12 +612,17 @@
         ks.map(([k, o]) => { const a = L.kindAdjust(LM, k); return `<div class="kv"><span>${esc(k.replace('檢定:', '') + (k.startsWith('檢定:') ? '檢定' : ''))}</span><span class="dim">${o.pick}/${o.seen}${a ? `　<span class="${a.adj > 0 ? 'good' : 'bad'}">${a.adj > 0 ? '+' : ''}${a.adj}</span>` : ''}</span></div>`; }).join('') +
         '<div class="hint">同一類看過 8 次才影響，最多 ±0.3 分。</div></div>';
     }
+    const Sn = Seen(), sc = Sn ? Sn.count(SEEN) : 0;
+    h += `<div class="card"><h5>實戰紀錄<span class="sub">${sc} 個選項</span></h5>` + (sc ? Sn.recent(SEEN, 6).map(x => `<div class="kv"><span class="line1" title="${esc(x.title)}">${esc(cut(x.title, 14))}</span><span class="dim">${esc(cut(Sn.summarize(x).text, 22))}</span></div>`).join('') : '') +
+      '<div class="hint">選了之後實際發生的事跟攻略不一樣（或攻略沒寫）就會記。下次同一層同一個選項，後面會多一段 [實戰]。</div>' + (sc ? '<div class="acts"><button id="snReset">清除實戰紀錄</button></div>' : '') + '</div>';
     h += '<div class="acts"><button id="lnReset">重設學習紀錄</button></div>';
     const open = new Set([...v.querySelectorAll('details[open]')].map(d => d.dataset.k));
     v.innerHTML = h;
     v.querySelectorAll('details').forEach(d => { if (open.has(d.dataset.k)) d.open = true; });
     $('lnOn').onchange = () => { S.learnOn = $('lnOn').checked; avoidChanged(); };
     $('lnReset').onclick = () => { if (!confirm('清除所有習慣學習紀錄？不能復原。')) return; LM = L.create(); saveLearn(); avoidChanged(); };
+    const sr = $('snReset');
+    if (sr) sr.onclick = () => { if (!confirm('清除所有實戰紀錄？不能復原。')) return; SEEN = {}; saveSeen(); avoidChanged(); };
     const fx = $('lnFix');
     if (fx) fx.onclick = e => { const c = e.target.closest('.chip'); if (!c) return; L.fixLast(LM, c.dataset.c || null); saveLearn(); avoidChanged(); };
   }
@@ -846,8 +880,8 @@
         }
         if (o.avoid) mk += `<span class="mk bad" title="避開清單：${esc(o.avoid.join('、'))}">🚫</span>`;
         if (o.route) mk += '<span class="mk" title="往目標房間的路上">🎯</span>';
-        const hit = (o.hits || []).filter(x => !x.avoid && !x.route).sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
-        if (hit) mk += `<span class="mk" title="${esc(hitText(hit))}">${hit.learn ? '📈' : hit.dest ? '🚪' : hit.score > 0 ? '✅' : '⚠️'}</span>`;
+        const hit = (o.hits || []).filter(x => !x.avoid && !x.route).sort((a, b) => (b.seen ? 9 : Math.abs(b.score)) - (a.seen ? 9 : Math.abs(a.score)))[0];
+        if (hit) mk += `<span class="mk" title="${esc(hitText(hit))}">${hit.seen ? '📝' : hit.learn ? '📈' : hit.dest ? '🚪' : hit.score > 0 ? '✅' : '⚠️'}</span>`;
         let right = '';
         if (c && c.special) right = '<span class="pill p-mid"><i style="width:100%"></i><b>★特殊</b></span>';
         else if (c) right = `<span class="ic" title="${esc(c.stat || '檢定')}">${STAT_IC[c.stat] || '🎲'}</span>${pill(c.p, pct(c.p))}`;
@@ -875,7 +909,7 @@
       h += `<details class="fold" data-k="raw"><summary>辨識原文</summary><pre>${esc(j(lastRaw.header))}\n----\n${esc(j(lastRaw.main))}</pre></details>`;
     }
     if (!(globalThis.HulinGuide && globalThis.HulinGuide.ready)) h += `<div class="hint">${guideErr ? `<span class="bad">攻略資料載入失敗：${esc(guideErr)}</span>` : '攻略資料載入中…'}</div>`;
-    h += '<details class="fold hint" data-k="help"><summary>圖示說明</summary>⭐ 推薦　色條＝成功率　📖 攻略（＋／－＝預期好壞）　✅⚠️ 知識庫　🚫 避開清單　🎯 往目標　📈 習慣學習<br>💪力量 🏃敏捷 🫀體質 👁️感知 📚智力 💬魅力。點任一列看理由。</details>';
+    h += '<details class="fold hint" data-k="help"><summary>圖示說明</summary>⭐ 推薦　色條＝成功率　📖 攻略（＋／－＝預期好壞）　✅⚠️ 知識庫　📝 你的實戰紀錄　🚫 避開清單　🎯 往目標　📈 習慣學習<br>💪力量 🏃敏捷 🫀體質 👁️感知 📚智力 💬魅力。點任一列看理由。</details>';
     return h;
   }
 
@@ -906,8 +940,9 @@
     // 知識庫的猜測在攻略已經有確定結果時，分數小的（±0.5）不放
     const rest = (o.hits || []).filter(x => !x.avoid && !x.route && x.src !== '特殊');
     const known = !!(g && (g.success || g.failure));
-    const kb = rest.filter(x => !x.dest && !x.learn && !(known && Math.abs(x.score) < 1)).sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
-    const pick = [rest.find(x => x.dest && x.strong), kb, rest.find(x => x.learn)].filter(Boolean);
+    const kb = rest.filter(x => !x.dest && !x.learn && !x.seen && !(known && Math.abs(x.score) < 1)).sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
+    // 你自己的實戰紀錄（選了之後實際發生過的事）一定放，寫在最後面
+    const pick = [rest.find(x => x.dest && x.strong), kb, rest.find(x => x.learn), rest.find(x => x.seen)].filter(Boolean);
     for (const h of pick) parts.push(sp(hitCls(h), hitText(h)));
     if (!parts.length && !(best && r.options.length > 1)) return '';
     return (best ? '⭐ ' + (parts.length ? '' : '推薦') : '') + parts.join('　');
@@ -993,7 +1028,7 @@
     const sig = sigOf(r);
     if (sig === lastPickSig) return;
     lastPickSig = sig;
-    logStep(i);
+    logStep(i); startObs(i);
     if (r.kind === 'combat' || r.options.length < 2) return;
     L.picked(LM, r.options.map(o => o.pkind || ''), i, r.best);
     saveLearn();
@@ -1879,7 +1914,7 @@
       lastClickSig = p.sig; lastClickAt = Date.now();
       showPlay(`🤖 已點：${p.t.title}`);
       logEvent('pick', p.t.title);
-      if (!['vote', 'continue', 'shop', 'unknown'].includes(lastRes.kind)) logStep(lastRes.options.findIndex(o => o.title === p.t.title && (p.t.y == null || o.y === p.t.y)));
+      if (!['vote', 'continue', 'shop', 'unknown'].includes(lastRes.kind)) { const pi = lastRes.options.findIndex(o => o.title === p.t.title && (p.t.y == null || o.y === p.t.y)); logStep(pi); startObs(pi); }
       if (p.t.skill) skillUse[p.t.skill] = (skillUse[p.t.skill] || 0) + 1;
       // 技能清單：按了「返回」或已經開過兩次 → 這場不再開（避免「技能→返回→技能」一直循環）
       if (p.t.ctype === 'skillmenu' && ++skillMenuOpens >= 2) skillMenuShut = true;
@@ -2079,6 +2114,7 @@
       const lvNow = lastRes.guide && lastRes.guide.level ? lastRes.guide.level.id : '';
       if (lvNow && lvNow !== curLevelId) { curLevelId = lvNow; if (S.routeTarget && !S.routeFrom) lastRes = Adv.analyze(resp.main, resp.header, advCtx()); }
       recentText.push(mainText.slice(-300)); if (recentText.length > 4) recentText.shift();
+      try { checkObs(); } catch (e) { console.warn('[後室小幫手] 實戰紀錄', e); obs = null; }
       // 背包開著：顯示「往目標的路」懸浮窗；認出一般的遊戲畫面才收起來（懸浮窗蓋住文字時讀不到背包的字）
       const invNow = sheetSeen || /身上的裝備|背包與裝備/.test(mainText) || (mainText.match(/頭部|身體|腳部|飾品|手套|斗篷|腰間|特殊能力/g) || []).length >= 2;
       if (invNow !== invOpen && (invNow || lastRes.kind !== 'unknown')) { invOpen = invNow; if (!invNow) floatShut = false; }
@@ -2523,7 +2559,7 @@
     return h;
   }
   function runsText() {
-    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成' };
+    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成', seen: '實戰', break: '武器壞了' };
     return runs.map(r => runLine(r) + '\n' + r.ev.map(e => `  ${fmtT(e.t)} ${KN[e.k] || e.k}：${e.s}`).join('\n') + (r.result ? '\n  結算：' + r.result : '')).join('\n\n');
   }
 
@@ -2646,7 +2682,7 @@
   }
 
   // 除錯用（content script 在獨立環境，網頁本身看不到）
-  globalThis.__hulinDebug = { readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
+  globalThis.__hulinDebug = { startObs, checkObs, seen: () => SEEN, obs: () => obs, readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
 
   // 物品／合成資料庫（data/items.json，商店優先度用）
   async function loadItems() {
