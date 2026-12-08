@@ -518,7 +518,63 @@
     return pick;
   }
 
-  const api = { load, findItem, parseInventory, rank, plan, craftPlan, recipes: () => (DB ? DB.recipes : []), mods: () => (DB ? DB.mods : []), equipStats, levSim, item: it, get ready() { return !!DB; }, EQUIP_ROWS, BUILDS, nextStatPoint, attrMult };
+  // 物品的效果（短）：「理智+3 口渴+8 治 7 種狀態」「傷害 4 耐久 20」
+  function effectText(id) {
+    const x = it(id);
+    if (!x) return '';
+    const p = [];
+    if (x.slot === 0) {
+      for (const [k, l] of [['heal', '體力'], ['calm', '理智'], ['food', '飢餓'], ['water', '口渴'], ['partyCalm', '全隊理智'], ['maxHp', '體力上限'], ['progress', '出口'], ['combatDamage', '戰鬥傷害']]) if (x[k]) p.push(`${l}${x[k] > 0 ? '+' : ''}${x[k]}`);
+      if (x.cures && x.cures.length) p.push(`治 ${x.cures.length} 種狀態`);
+    } else for (const [k, v] of Object.entries(equipStats(x))) p.push(v > 1 || k === '傷害' || k === '耐久' ? `${k} ${v}` : k);
+    return p.join(' ');
+  }
+  // 現在做得出來的所有組合（不管划不划算），和只差一樣材料的。
+  // 回傳 { can:[{ kind:'recipe'|'mod', out, name, n, parts, tools, gain, good, effect }], near:[{ name, parts, miss }] }
+  function craftAll(inv) {
+    const res = { can: [], near: [] };
+    if (!DB || !inv) return res;
+    const nm = i => (it(i) ? it(i).n : i);
+    const have = Object.assign({}, inv.bag || {});
+    const hand = ['右手', '左手'].map(k => inv.equip && inv.equip[k]).filter(Boolean);
+    for (const h of hand) have[h] = (have[h] || 0) + 1;
+    for (const r of DB.recipes) {
+      const o = it(r.out);
+      if (!o || o.personal) continue;
+      const left = Object.assign({}, have), used = [], tools = [], miss = [];
+      for (const alts of r.in) {
+        const a = alts.find(([i, n]) => (left[i] || 0) >= n);
+        if (a) { left[a[0]] -= a[1]; used.push(a); } else { miss.push(alts.map(([i, n]) => nm(i) + (n > 1 ? '×' + n : '')).join('或')); used.push(alts[0]); }
+      }
+      for (const alts of r.tools) {
+        const a = alts.find(([i]) => (left[i] || 0) >= 1);
+        if (a) { left[a[0]] -= 1; tools.push(a[0]); } else { miss.push(alts.map(([i]) => nm(i)).join('或')); tools.push(alts[0][0]); }
+      }
+      const parts = used.map(([i, n]) => nm(i) + (n > 1 ? '×' + n : '')).join('＋') + (tools.length ? '＋' + tools.map(i => nm(i) + '（工具）').join('＋') : '');
+      const name = nm(r.out) + (r.n > 1 ? '×' + r.n : '');
+      if (miss.length === 1 && used.length + tools.length >= 2) res.near.push({ out: r.out, name, parts, miss: miss[0] });
+      if (miss.length) continue;
+      const cost = used.reduce((s, [i, n]) => s + itemWorth(inv, i, true) * n, 0);
+      const gain = Math.round((itemWorth(inv, r.out) * (r.n || 1) - cost) * 10) / 10;
+      res.can.push({ kind: 'recipe', out: r.out, name, n: r.n || 1, parts, tools, gain, good: gain >= 1, effect: effectText(r.out) });
+    }
+    // 武器強化：武器＋強化用的東西
+    const weapons = Object.keys(have).filter(i => have[i] > 0 && it(i) && it(i).slot === 3 && it(i).damage);
+    for (const md of DB.mods) {
+      if (!(have[md.item] > 0)) continue;
+      for (const w of weapons) {
+        if ((md.melee && isRanged(w)) || (md.ranged && !isRanged(w))) continue;
+        const eff = [md.damage ? `傷害+${md.damage}` : '', md.hit ? `命中+${md.hit}` : '', md.repair ? '修耐久' : '', md.effect ? `附加效果${md.chance ? ' ' + md.chance + '%' : ''}` : ''].filter(Boolean).join(' ');
+        const mv = modValue(md, w);
+        res.can.push({ kind: 'mod', out: w, name: `${nm(w)}：${md.name}`, n: 1, parts: `${nm(w)}＋${nm(md.item)}`, tools: [], gain: Math.round(2 * mv.k * 10) / 10, good: mv.k >= 0.8, effect: eff + (mv.why ? `（${mv.why}）` : '') });
+      }
+    }
+    res.can.sort((a, b) => b.gain - a.gain);
+    res.near.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'));
+    return res;
+  }
+
+  const api = { load, findItem, parseInventory, rank, plan, craftPlan, craftAll, effectText, recipes: () => (DB ? DB.recipes : []), mods: () => (DB ? DB.mods : []), equipStats, levSim, item: it, get ready() { return !!DB; }, EQUIP_ROWS, BUILDS, nextStatPoint, attrMult };
   root.HulinShop = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

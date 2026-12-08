@@ -706,7 +706,7 @@
     h += statsHtml();
 
     const gl = r.guide && r.guide.level;
-    if (r.level || r.exit || gl) {
+    if (!r.craft && (r.level || r.exit || gl)) {
       h += '<div class="sec"><h4>📍 ' + esc(gl ? gl.label : r.level ? r.level.name : '目前樓層') + (gl && gl.danger ? `　<span class="${/高/.test(gl.danger) ? 'bad' : /中/.test(gl.danger) ? 'mid' : 'good'}">危險度 ${esc(gl.danger)}</span>` : '') + '</h4>';
       if (r.exit) h += `<div class="dim">出口進度 ${r.exit.cur}/${r.exit.max}</div><div class="prog"><i style="width:${Math.min(100, r.exit.cur / r.exit.max * 100)}%"></i></div>`;
       const tips = (r.level ? r.level.tips.slice() : []);
@@ -733,6 +733,7 @@
     }
 
     if (r.shop) h += shopHtml(r.shop);
+    if (r.craft) h += craftHtml(r.craft);
     if (lastGear && !r.shop && !r.level) {
       h += `<div class="sec"><h4>🎒 開局裝備（${lastGear.left}/${lastGear.total} 點）</h4>`;
       h += `<div class="n">${lastGear.picks.length ? '挑：' + esc(lastGear.picks.map(p => p.item).join('、')) : '沒有值得挑的'}</div>`;
@@ -766,10 +767,25 @@
       const j = a => Array.isArray(a) ? a.map(l => (l.h ? `[${l.h}] ` : '') + l.text).join('\n') : String(a || '');
       h += `<div class="sec"><h4>🔍 OCR 原文</h4><pre>${esc(j(lastRaw.header))}\n----\n${esc(j(lastRaw.main))}</pre></div>`;
     }
-    h += '<div class="hint">成功率＝d20＋加值 ≥ 難度（未計入大成功／大失敗）。📖＝本機攻略資料庫（玩家整理的非官方速查，資料 2026-11-09，遊戲更新後可能不準）；「預期」是成功／失敗結果按成功率加權的粗估分數。' +
-      (globalThis.HulinGuide && globalThis.HulinGuide.ready ? '' : (guideErr ? `<span class="bad">攻略資料庫載入失敗：${esc(guideErr)}</span>` : '攻略資料庫載入中…')) + '</div>';
+    h += '<div class="hint">成功率＝d20＋加值 ≥ 難度。📖＝攻略資料（2026-11-09，可能過時）。' +
+      (globalThis.HulinGuide && globalThis.HulinGuide.ready ? '' : (guideErr ? `<span class="bad">攻略資料載入失敗：${esc(guideErr)}</span>` : '攻略資料載入中…')) + '</div>';
     out.innerHTML = h;
     renderOverlay();
+  }
+
+  // 合成畫面：做得出來的組合（划算的在前、左邊有黃線），和只差一樣材料的
+  function craftHtml(c) {
+    let h = `<div class="sec"><h4>現在做得出來<span style="margin-left:auto">${c.can.length} 種</span></h4>`;
+    if (!c.can.length) h += '<div class="hint">背包裡的東西湊不出配方。</div>';
+    for (const x of c.can) h += `<div class="opt${x.good ? ' best' : ''}"><div class="t">${itemIcon(x.out)} ${esc(x.name)}${x.good ? ' <span class="badge good">划算</span>' : ''}</div>` +
+      `<div class="c">${esc(x.parts)}</div>${x.effect ? `<div class="c dim">${esc(x.effect)}</div>` : ''}</div>`;
+    h += '</div>';
+    if (c.near.length) h += `<details class="fold" data-k="near"><summary>只差一樣材料 ${c.near.length} 種</summary>${c.near.map(x => `<div class="n"><b>${esc(x.name)}</b> <span class="dim">${esc(x.parts)}</span> <span class="bad">缺 ${esc(x.miss)}</span></div>`).join('')}</details>`;
+    const notes = [];
+    if (!c.full) notes.push('清單要捲動才看得完，沒讀到的用上次讀的背包補。');
+    if (c.unknown && c.unknown.length) notes.push(`認不出：${c.unknown.slice(0, 3).join('、')}`);
+    notes.push('「划算」＝做出來的比材料值錢。工具不會消耗。');
+    return h + `<div class="hint" style="margin-top:6px">${esc(notes.join(' '))}</div>`;
   }
 
   // 避開清單命中的警示、目標房間的提示（分析頁最上面）
@@ -828,7 +844,7 @@
     const tips = (r.level ? r.level.tips.slice() : []);
     if (gl && gl.tips) tips.push('📖 ' + gl.tips);
     if (gl && gl.route) tips.push('📖 出口路線：' + gl.route);
-    if (tips.length) h += `<details class="fold" data-k="tips"><summary>樓層提示 ${tips.length} 條</summary><ul>${tips.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
+    if (tips.length && !r.craft) h += `<details class="fold" data-k="tips"><summary>樓層提示 ${tips.length} 條</summary><ul>${tips.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
     if (r.guide && r.guide.event) h += `<div class="n gd line1">📖 ${esc(r.guide.event.kind)}「${esc(r.guide.event.title.replace(/\{[a-z]+\}/g, '…'))}」</div>`;
     if (r.guide && r.guide.hints.length) for (const x of r.guide.hints) h += `<div class="n line1 ${/戰鬥/.test(x.kind) ? 'bad' : /休息|商店/.test(x.kind) ? 'good' : 'mid'}" title="${esc(x.line)}">🔮 ${esc(x.text)}</div>`;
 
@@ -866,6 +882,7 @@
       h += '</div>';
     }
 
+    if (r.craft) h += craftHtml(r.craft);
     if (r.options.length && !r.shop) {
       const title = r.kind === 'vote' ? '誰來做檢定' : r.kind === 'combat' ? '行動' : '選項';
       h += `<div class="sec"><h4>${title}</h4>`;
@@ -2044,7 +2061,7 @@
       }
       bmp = await captureBitmap(hide);
       if (!bmp) return;
-      let resp, shopRead = null, loadTick = 0, sheetSeen = false;
+      let resp, shopRead = null, loadTick = 0, sheetSeen = false, craftRead = null;
       try {
         const lay = layout();
         // 模型還沒載好（第一次用、或剛換引擎）：狀態列顯示在載哪個、等了幾秒，不然看起來像當掉
@@ -2060,6 +2077,15 @@
         // 商店（販賣機、收費亭…）：另外讀商品卡片
         const mt = resp.skipped ? '' : resp.main.map(l => l.text).join(' ');
         if (/買好了|繼續探索|硬[幣弊]/.test(mt)) shopRead = await readShop(bmp, lay);
+        // 合成畫面（清單每一列右邊都有「放上去」）：讀清單，分析頁改列出做得出來的組合
+        // （後面的字會透出一些物品清單：看到「消耗品／道具／放上去」再去確認左上角的「合成」或右上的「工作台」）
+        if (!resp.skipped && !shopRead && /消耗品|道具|放上去|拼拼看|工作台/.test(mt)) {
+          try {
+            const base = chrome.runtime.getURL('');
+            const tl = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.055, x1: 0.2, y0: 0.075, y1: 0.155 }, { base, maxLines: 1 });
+            if (tl.some(l => /合成|台成|合戍/.test(l.text)) || craftScreen(await craftHead(bmp, lay))) craftRead = await readCraft(bmp, lay);
+          } catch (e) { console.warn('[後室小幫手] 合成清單', e); }
+        }
         // 背包視窗開著沒（屬性條的黃色方塊；字太小 OCR 讀不出來時靠這個）：開著就顯示「往目標的路」懸浮窗
         if (!resp.skipped && !shopRead && S.routeTarget && S.routeFloat !== false) { try { sheetSeen = !!globalThis.HulinOcr.findSheetRegion(bmp, lay); } catch (e) {} }
         // 建角色的「開局裝備」視窗：看左上角的視窗標題
@@ -2110,9 +2136,15 @@
         }
       }
       lastRes = Adv.analyze(resp.main, resp.header, advCtx());
+      if (craftRead) {
+        // 合成畫面蓋住了後面的選項：不分析選項，改顯示組合
+        const good = craftRead.can.filter(c => c.good).length;
+        Object.assign(lastRes, { kind: 'craft', craft: craftRead, options: [], rows: [], best: -1, notes: [], avoidWarn: [], routeHit: [],
+          summary: craftRead.can.length ? `可以合成 ${craftRead.can.length} 種${good ? `，${good} 種划算` : ''}` : '現在沒有做得出來的組合' });
+      }
       // 目前在哪一層：第一次讀到（或換層了）要重算「往目標的下一步」，所以再分析一次
       const lvNow = lastRes.guide && lastRes.guide.level ? lastRes.guide.level.id : '';
-      if (lvNow && lvNow !== curLevelId) { curLevelId = lvNow; if (S.routeTarget && !S.routeFrom) lastRes = Adv.analyze(resp.main, resp.header, advCtx()); }
+      if (lvNow && lvNow !== curLevelId) { curLevelId = lvNow; if (S.routeTarget && !S.routeFrom && !craftRead) lastRes = Adv.analyze(resp.main, resp.header, advCtx()); }
       recentText.push(mainText.slice(-300)); if (recentText.length > 4) recentText.shift();
       try { checkObs(); } catch (e) { console.warn('[後室小幫手] 實戰紀錄', e); obs = null; }
       // 背包開著：顯示「往目標的路」懸浮窗；認出一般的遊戲畫面才收起來（懸浮窗蓋住文字時讀不到背包的字）
@@ -2248,34 +2280,59 @@
   }
   // 工作台左邊的物品清單：每一列＝{ y0, y1, id, name }；「放上去」鍵在清單框右邊外面一點
   async function craftRows(lay) {
-    const O = globalThis.HulinOcr, H = globalThis.HulinShop, base = chrome.runtime.getURL('');
     const bmp = await captureBitmap(true);
     if (!bmp) return null;
     try {
       if (!craftScreen(await craftHead(bmp, lay))) return { notCraft: true };   // 安全：不是工作台就不要亂點（背包同位置是「丟掉」）
-      // 整塊清單一次讀：每一列＝名稱一行＋緊貼在下面的說明一行（底色會因滑鼠停留變色，不靠底色分列）
-      const C = lay.canvas;
-      const all = await O.ocrRegion(bmp, lay, { x0: 0.08, x1: 0.53, y0: 0.15, y1: 0.98 }, { base, maxLines: 40 });
-      const bagHead = all.find(l => /背包裡|包裡\s*\d/.test(l.text));
-      const lines = all.filter(l => !/手上的武器|背包裡|包裡\s*\d/.test(l.text)).sort((a, b) => a.y - b.y);
-      const handIds = S.inv && S.inv.equip ? ['右手', '左手'].map(k => S.inv.equip[k]).filter(Boolean) : [];
-      const rows = [];
-      for (let k = 0; k < lines.length; k++) {
-        const l = lines[k], nx = lines[k + 1];
-        const pair = nx && nx.y - l.y <= 24;
-        const name = l.text.replace(/^[^㐀-鿿\[［]*/, '');
-        const desc = pair ? nx.text : '';
-        if (pair) k++;
-        const nm = await ocrItemName(bmp, lay, { x0: 0.1, x1: 0.4, y0: (l.y - 11 - C.y) / C.h, y1: (l.y + 10 - C.y) / C.h }, desc, [name]);
-        let f = nm.id ? nm : H.findItem(name, 0.5, desc);
-        // 手上的武器那一列：「[右手] 平底鍋（耐久 20/20）」
-        if (!f && /右手|左手|手\]/.test(name)) f = H.findItem(name.replace(/^.*?[\]］]\s*/, ''), 0.5, desc);
-        // 「背包裡」標題上面＝手上的武器（名稱常讀不出來）：用已知的手上武器
-        if (!f && bagHead && l.y < bagHead.y && handIds.length) f = { id: handIds[0] };
-        rows.push({ cy: (l.y + (pair ? 8 : 0) - C.y) / C.h, id: f ? f.id : null, text: name, bx: 0.559 });
-      }
-      return rows;
+      return (await craftList(bmp, lay, true)).rows;
     } finally { bmp.close(); }
+  }
+  // 讀工作台左邊的清單（用現成的截圖）。deep＝名稱認不出來時多讀幾次（慢）；回傳 { rows, used（背包用了幾格）}
+  async function craftList(bmp, lay, deep) {
+    const O = globalThis.HulinOcr, H = globalThis.HulinShop, base = chrome.runtime.getURL('');
+    // 整塊清單一次讀：每一列＝名稱一行＋緊貼在下面的說明一行（底色會因滑鼠停留變色，不靠底色分列）
+    const C = lay.canvas;
+    const all = await O.ocrRegion(bmp, lay, { x0: 0.08, x1: 0.53, y0: 0.15, y1: 0.98 }, { base, maxLines: 40 });
+    const bagHead = all.find(l => /背包裡|包裡\s*\d/.test(l.text));
+    const um = bagHead && bagHead.text.match(/(\d+)\s*[\/／]\s*\d+/);
+    const lines = all.filter(l => !/手上的武器|背包裡|包裡\s*\d/.test(l.text)).sort((a, b) => a.y - b.y);
+    const handIds = S.inv && S.inv.equip ? ['右手', '左手'].map(k => S.inv.equip[k]).filter(Boolean) : [];
+    const rows = [];
+    for (let k = 0; k < lines.length; k++) {
+      const l = lines[k], nx = lines[k + 1];
+      const pair = nx && nx.y - l.y <= 24;
+      const name = l.text.replace(/^[^㐀-鿿\[［]*/, '');
+      const desc = pair ? nx.text : '';
+      if (pair) k++;
+      // 名稱後面黏著類別（「瓶裝水 消耗品」）：先用整行找，找不到再放大重讀
+      let f = deep ? null : H.findItem(name.replace(/\s*(消耗品|道具|武器|裝備|材料|彈藥)\s*$/, ''), 0.5, desc) || H.findItem(name, 0.5, desc);
+      if (!f) { const nm = await ocrItemName(bmp, lay, { x0: 0.1, x1: 0.4, y0: (l.y - 11 - C.y) / C.h, y1: (l.y + 10 - C.y) / C.h }, desc, [name]); f = nm.id ? nm : H.findItem(name, 0.5, desc); }
+      // 手上的武器那一列：「[右手] 平底鍋（耐久 20/20）」
+      if (!f && /右手|左手|手\]/.test(name)) f = H.findItem(name.replace(/^.*?[\]］]\s*/, ''), 0.5, desc);
+      // 「背包裡」標題上面＝手上的武器（名稱常讀不出來）：用已知的手上武器
+      const inHand = !!(bagHead && l.y < bagHead.y);
+      if (!f && inHand && handIds.length) f = { id: handIds[0] };
+      rows.push({ cy: (l.y + (pair ? 8 : 0) - C.y) / C.h, id: f ? f.id : null, text: name, bx: 0.559, hand: inHand });
+    }
+    return { rows, used: um ? Number(um[1]) : null };
+  }
+  // 合成畫面開著：從清單讀出現在有什麼，算出所有做得出來的組合（分析頁用）
+  async function readCraft(bmp, lay) {
+    const H = globalThis.HulinShop;
+    if (!H || !H.ready) return null;
+    const { rows, used } = await craftList(bmp, lay, false);
+    const bagRows = rows.filter(r => !r.hand);
+    // 清單一頁放得下（讀到的列數 ≥ 背包用掉的格數）就只看畫面；放不下（要捲動）才用上次讀到的背包補
+    const full = used != null && bagRows.length >= used;
+    const known = S.inv && (S.invFor === (S.charName || '') || similarName(S.invFor, S.charName)) ? S.inv : null;
+    const inv = { equip: Object.assign({}, known ? known.equip : {}), bag: full || !known ? {} : Object.assign({}, known.bag) };
+    const cnt = {};
+    for (const r of bagRows) if (r.id) cnt[r.id] = (cnt[r.id] || 0) + 1;
+    for (const [id, n] of Object.entries(cnt)) inv.bag[id] = Math.max(inv.bag[id] || 0, n);
+    const hand = rows.find(r => r.hand && r.id);
+    if (hand && !inv.equip.右手) inv.equip.右手 = hand.id;
+    if (!rows.length) return null;
+    return Object.assign(H.craftAll(inv), { full, used, read: bagRows.filter(r => r.id).length, unknown: bagRows.filter(r => !r.id).map(r => r.text).filter(t => t && [...t].length <= 10) });
   }
   // 右上「工作台」字樣＝合成畫面開著
   async function craftHead(bmp, lay) {
