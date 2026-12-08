@@ -405,6 +405,11 @@
         const m = attrMult(f.id, opts.attrs);
         if (m.k !== 1) { score *= m.k; if (m.why) why.push(m.why); }
       }
+      // 習慣學習（lib/learn.js）：常因口渴／理智結束、買了很少用、武器常壞 → 慢慢調整
+      if (score > 0 && opts.learn) {
+        const m = opts.learn(f.id, it(f.id), { isRepair: DB.mods.some(md => md.item === f.id && md.repair) });
+        if (m && m.k !== 1) { score *= m.k; if (m.why) why.push(m.why); }
+      }
       const blocked = (KEEP_ONE.has(f.id) && score === 0) || /專屬|沒用/.test(why.join(''));
       if (!blocked) {
         const c = craftBonus(inv, f.id, shopIds);

@@ -19,14 +19,20 @@
   function resizeGray(gray, w, h, nw, nh) {
     const out = new Float32Array(nw * nh);
     const sx = w / nw, sy = h / nh;
+    // 每一欄的來源位置與權重先算好（每一列都一樣）
+    const X0 = new Int32Array(nw), X1 = new Int32Array(nw), DX = new Float64Array(nw);
+    for (let i = 0; i < nw; i++) {
+      const fx = Math.max(0, (i + 0.5) * sx - 0.5);
+      X0[i] = Math.min(w - 1, Math.floor(fx)); X1[i] = Math.min(w - 1, X0[i] + 1); DX[i] = fx - X0[i];
+    }
     for (let j = 0; j < nh; j++) {
       const fy = Math.max(0, (j + 0.5) * sy - 0.5);
       const y0 = Math.min(h - 1, Math.floor(fy)), y1 = Math.min(h - 1, y0 + 1), dy = fy - y0;
+      const r0 = y0 * w, r1 = y1 * w, o = j * nw;
       for (let i = 0; i < nw; i++) {
-        const fx = Math.max(0, (i + 0.5) * sx - 0.5);
-        const x0 = Math.min(w - 1, Math.floor(fx)), x1 = Math.min(w - 1, x0 + 1), dx = fx - x0;
-        const a = gray[y0 * w + x0], b = gray[y0 * w + x1], c = gray[y1 * w + x0], d = gray[y1 * w + x1];
-        out[j * nw + i] = (a * (1 - dx) + b * dx) * (1 - dy) + (c * (1 - dx) + d * dx) * dy;
+        const x0 = X0[i], x1 = X1[i], dx = DX[i];
+        const a = gray[r0 + x0], b = gray[r0 + x1], c = gray[r1 + x0], d = gray[r1 + x1];
+        out[o + i] = (a * (1 - dx) + b * dx) * (1 - dy) + (c * (1 - dx) + d * dx) * dy;
       }
     }
     return out;
@@ -38,16 +44,25 @@
     const targetWidth = opts.targetWidth || 1800;
     const { width: w, height: h, data } = img;
     // 兩種亮度：RGB 最大值（彩色字也算亮），RGB 最小值（金色底的選中列裡，白字和金底差最多）
-    const gMax = new Float32Array(w * h), gMin = new Float32Array(w * h);
+    const gMax = new Uint8Array(w * h), gMin = new Uint8Array(w * h);
     for (let i = 0, p = 0; i < w * h; i++, p += 4) {
-      gMax[i] = Math.max(data[p], data[p + 1], data[p + 2]);
-      gMin[i] = Math.min(data[p], data[p + 1], data[p + 2]);
+      const r = data[p], g = data[p + 1], b = data[p + 2];
+      gMax[i] = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      gMin[i] = r < g ? (r < b ? r : b) : (g < b ? g : b);
     }
-    const rowStats = (arr, y) => {
-      const sorted = Array.from(arr.subarray(y * w, (y + 1) * w)).sort((a, b) => a - b);
-      const bg = sorted[Math.floor(w * 0.35)];
-      return { bg, hi: sorted[Math.floor(w * 0.995)] };
+    // 一列裡第 k 小的值：亮度只有 0～255，用直方圖找（跟排序後取第 k 個完全一樣，但快很多）
+    const hist = new Uint32Array(256);
+    const rowRank = (arr, y, ...fracs) => {
+      hist.fill(0);
+      for (let x = y * w, e = x + w; x < e; x++) hist[arr[x]]++;
+      return fracs.map(f => {
+        const k = Math.floor(w * f);
+        let v = 0, c = hist[0];
+        while (c <= k && v < 255) c += hist[++v];
+        return v;
+      });
     };
+    const rowStats = (arr, y) => { const [bg, hi] = rowRank(arr, y, 0.35, 0.995); return { bg, hi }; };
     // 每一列先決定用哪個通道：背景偏亮（金色選中列）就用最小值通道
     const useMin = new Uint8Array(h);
     for (let y = 0; y < h; y++) useMin[y] = rowStats(gMax, y).bg > 95 ? 1 : 0;
@@ -62,8 +77,7 @@
     if (opts.dark) {
       // 深色字、淺色底（例如戰鬥中輪到你時變成金色的隊伍卡）：比背景暗的才是字
       for (let y = 0; y < h; y++) {
-        const sorted = Array.from(gMax.subarray(y * w, (y + 1) * w)).sort((a, b) => a - b);
-        const bg = sorted[Math.floor(w * 0.6)], lo = sorted[Math.floor(w * 0.005)];
+        const [bg, lo] = rowRank(gMax, y, 0.6, 0.005);
         const span = Math.max(60, bg - lo);
         for (let x = 0; x < w; x++) {
           const v = Math.min(1, Math.max(0, (bg - gMax[y * w + x]) / span));

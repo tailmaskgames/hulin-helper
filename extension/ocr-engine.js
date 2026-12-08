@@ -8,7 +8,7 @@
 
   function poolSize() {
     const hc = (root.navigator && navigator.hardwareConcurrency) || 4;
-    return hc >= 8 ? 3 : 2;
+    return hc >= 12 ? 4 : hc >= 8 ? 3 : 2;
   }
 
   function getPool(base, opts) {
@@ -41,24 +41,34 @@
   // PaddleOCR 在 blob worker 裡跑（paddle-worker.js），載入失敗就記下原因、改用 Tesseract（重新選一次引擎會再試）
   let engine = 'tesseract', paddleP = null, paddleErr = '';
   let tessLoaded = false, paddleLoaded = false;
+  // 顯示卡（WebGPU）：wantGpu＝設定要不要用，paddleGpu＝目前載好的是不是顯示卡版，gpuErr＝顯示卡版失敗的原因（之後改用 CPU 版）
+  let wantGpu = true, paddleGpu = false, gpuErr = '';
   // 快取世代：換引擎或 PaddleOCR 失敗就 +1。辨識開始時記下世代，結束時世代變了就不寫進快取（避免新引擎的快取混到舊引擎的結果）
   let gen = 0;
   function resetCache() { gen++; cache.clear(); }
   const REC_TIMEOUT = 20000;   // PaddleOCR 單行辨識上限（正常一行 0.1 秒內）
   const activeEngine = () => (engine === 'paddle' && !paddleErr ? 'paddle' : 'tesseract');
+  // name：'tesseract'、'paddle'（能用顯示卡就用）、'paddle-cpu'（只用 CPU）
   function setEngine(name) {
-    const e = name === 'paddle' ? 'paddle' : 'tesseract';
+    const e = name === 'paddle' || name === 'paddle-cpu' ? 'paddle' : 'tesseract';
+    const g = name !== 'paddle-cpu';
+    // 換 CPU／顯示卡：重新載入 worker。世代也 +1，辨識到一半被關掉的那一批才不會被當成「PaddleOCR 壞了」
+    if (e === 'paddle' && g !== wantGpu) { wantGpu = g; gpuErr = ''; resetCache(); dropPaddle(); }
     if (e !== engine) { engine = e; resetCache(); }
     if (e === 'paddle' && paddleErr) { paddleErr = ''; resetCache(); }
     if (e === 'tesseract') dropPaddle();   // 不用了就關掉，放掉模型佔的記憶體
   }
   // loaded：目前要用的引擎模型載好了沒（還沒的話第一次辨識要等載入）
-  function engineInfo() { const a = activeEngine(); return { engine: a, want: engine, error: paddleErr, loaded: a === 'paddle' ? paddleLoaded : tessLoaded }; }
+  function engineInfo() {
+    const a = activeEngine();
+    return { engine: a, want: engine, error: paddleErr, loaded: a === 'paddle' ? paddleLoaded : tessLoaded, gpu: a === 'paddle' && paddleGpu, wantGpu, gpuError: gpuErr };
+  }
   // 關掉所有 PaddleOCR worker（還在等的辨識會直接失敗），下次要用再重新載入
   function dropPaddle() {
     const p = paddleP;
     paddleP = null;
     paddleLoaded = false;
+    paddleGpu = false;
     if (p) p.then(pool => pool.forEach(w => w.kill()), () => {});
   }
   // 辨識途中出錯：記下原因、關掉 worker、改用 Tesseract
@@ -73,7 +83,7 @@
     if (!paddleP) {
       const me = paddleP = (async () => {
         await null;   // 讓 me 先指定好
-        const make = async () => {
+        const make = async gpu => {
           // content script 不能直接 new Worker(擴充功能網址)，跟 Tesseract 一樣用 blob 轉一手
           const url = URL.createObjectURL(new Blob([`importScripts(${JSON.stringify(base + 'paddle-worker.js')});`], { type: 'text/javascript' }));
           const w = new Worker(url);
@@ -90,7 +100,7 @@
             w.postMessage(Object.assign({ id }, msg), transfer || []);
           });
           try {
-            await Promise.race([call({ type: 'init', base }), new Promise((_, rej) => setTimeout(() => rej(new Error('載入超過 60 秒')), 60000))]);
+            await Promise.race([call({ type: 'init', base, gpu }), new Promise((_, rej) => setTimeout(() => rej(new Error('載入超過 60 秒')), 60000))]);
           } catch (e) { w.terminate(); URL.revokeObjectURL(url); throw e; }
           URL.revokeObjectURL(url);
           return {
@@ -98,11 +108,19 @@
             kill: () => { failAll(new Error('PaddleOCR 已關閉')); w.terminate(); },
           };
         };
-        const first = await make(); // 先建一個，確定能用再建其他的
-        const n = ((root.navigator && navigator.hardwareConcurrency) || 4) >= 8 ? 2 : 1;
+        // 先試顯示卡版（快約 10 倍）；不能用就記下原因、改用 CPU 版
+        let gpu = wantGpu && !gpuErr, first = null;
+        if (gpu) {
+          try { first = await make(true); }
+          catch (e) { gpuErr = String((e && e.message) || e); gpu = false; console.warn('[後室小幫手] PaddleOCR 顯示卡版無法使用，改用 CPU：', e); }
+        }
+        if (!first) first = await make(false); // 先建一個，確定能用再建其他的
+        // 顯示卡版一個 worker 就夠（顯示卡本來就是一件一件排隊做）；CPU 版依核心數多開幾個
+        const hc = (root.navigator && navigator.hardwareConcurrency) || 4;
+        const n = gpu ? 1 : hc >= 12 ? 3 : hc >= 8 ? 2 : 1;
         // 第二個建不起來（例如記憶體不夠）就只用第一個，不要整個放棄
-        const rest = (await Promise.allSettled(Array.from({ length: n - 1 }, make))).filter(r => r.status === 'fulfilled').map(r => r.value);
-        if (paddleP === me) paddleLoaded = true;
+        const rest = (await Promise.allSettled(Array.from({ length: n - 1 }, () => make(false)))).filter(r => r.status === 'fulfilled').map(r => r.value);
+        if (paddleP === me) { paddleLoaded = true; paddleGpu = gpu; }
         return [first, ...rest];
       })().catch(e => { paddleP = null; throw e; });
     }
@@ -120,6 +138,7 @@
 
   // 依目前引擎辨識一批行，回傳用了幾個 worker
   async function recognizeJobs(jobs, opts) {
+    let noCache = false;
     if (activeEngine() === 'paddle') {
       let aborted = false;
       const g = gen;
@@ -142,13 +161,18 @@
       } catch (e) {
         aborted = true;
         // 途中換過引擎（舊 worker 被關掉）不算 PaddleOCR 壞掉，這批直接交給 Tesseract
-        if (g === gen) paddleFailed(e, '辨識失敗');
+        if (g === gen) {
+          // 顯示卡版出錯（例如顯示卡被重置）：下次改用 CPU 版的 PaddleOCR，不用整個退回 Tesseract
+          // 這一批先給 Tesseract 讀，但不寫進快取（下一次就會用 PaddleOCR CPU 版重讀）
+          if (paddleGpu) { gpuErr = String((e && e.message) || e); noCache = true; console.warn('[後室小幫手] PaddleOCR 顯示卡版辨識失敗，改用 CPU：', e); dropPaddle(); }
+          else paddleFailed(e, '辨識失敗');
+        }
       }
     }
     const g = gen;
     const pool = await getPool(opts.base || '', opts);
     await recognizeAll(pool, jobs);
-    for (const j of jobs) j.gen = g;
+    for (const j of jobs) j.gen = noCache ? -1 : g;
     return pool.length;
   }
   // 這一行可以寫進快取嗎：辨識完、而且辨識途中沒換過引擎
@@ -163,10 +187,14 @@
     return { data: id.data, width: w, height: h };
   }
 
-  async function toBlob(img) {
-    const c = new OffscreenCanvas(img.width, img.height);
-    c.getContext('2d').putImageData(new ImageData(img.data, img.width, img.height), 0, 0);
-    return c.convertToBlob({ type: 'image/png' });
+  // 給 Tesseract 的圖：前處理後已經是灰階，直接包成 PGM（不用壓縮，比編 PNG 快很多；Leptonica 讀得懂）
+  function toBlob(img) {
+    const { width: w, height: h, data: d } = img;
+    const head = new TextEncoder().encode(`P5\n${w} ${h}\n255\n`);
+    const out = new Uint8Array(head.length + w * h);
+    out.set(head);
+    for (let i = 0, p = 0, o = head.length; i < w * h; i++, p += 4) out[o + i] = d[p];
+    return new Blob([out], { type: 'image/x-portable-graymap' });
   }
 
   // ---------- 行快取：同一行字（不管在畫面哪個位置）辨識一次就好 ----------
@@ -416,14 +444,20 @@
     // 畫面沒變、或文字還在逐字出現（跟上一張不一樣）就先不做 OCR
     const key = opts.key || 'default';
     const st = tabState[key] || (tabState[key] = {});
-    const thumb = Pre.thumbHash(main);
-    const changed = Pre.thumbDiff(thumb, st.lastOcrThumb); // 跟上次 OCR 時比，有幾格變了
-    const moving = Pre.thumbDiff(thumb, st.prevThumb);     // 跟一秒前比（文字還在逐字出現）
-    st.prevThumb = thumb;
-    st.movingRuns = moving >= 2 ? (st.movingRuns || 0) + 1 : 0;
-    // 一直在動（例如有動畫的區塊）超過 3 次也照樣辨識，不要卡住
-    if (!opts.force && (changed < 2 || (moving >= 2 && st.movingRuns <= 3))) {
-      return { skipped: true, reason: changed < 2 ? 'unchanged' : 'animating' };
+    // opts.thumb：同一刻先用 JPEG 截圖看過（peek）的縮圖。JPEG 和 PNG 的縮圖會有些微差異，
+    // 所以「畫面有沒有變」一律拿 JPEG 的縮圖互相比，不混著比
+    const thumb = opts.thumb || Pre.thumbHash(main);
+    if (!opts.thumb) {
+      const changed = Pre.thumbDiff(thumb, st.lastOcrThumb); // 跟上次 OCR 時比，有幾格變了
+      const moving = Pre.thumbDiff(thumb, st.prevThumb);     // 跟一秒前比（文字還在逐字出現）
+      st.prevThumb = thumb;
+      st.movingRuns = moving >= 2 ? (st.movingRuns || 0) + 1 : 0;
+      // 一直在動（例如有動畫的區塊）超過 3 次也照樣辨識，不要卡住
+      if (!opts.force && (changed < 2 || (moving >= 2 && st.movingRuns <= 3))) {
+        return { skipped: true, reason: changed < 2 ? 'unchanged' : 'animating' };
+      }
+      // peek：只看要不要辨識；要的話呼叫端會再截一張 PNG、帶著這個縮圖來辨識
+      if (opts.peek) return { skipped: false, peek: true, thumb };
     }
     const header = cropFrom(bmp, rectOf(layout.regions.header));
     const party = layout.regions.party ? cropFrom(bmp, rectOf(layout.regions.party)) : null;
@@ -441,9 +475,9 @@
       main: mainLines.slice(), header: finish(headJobs).slice(), party: finish(partyJobs).slice(),
       conf: mainLines.conf, ms: Math.round(performance.now() - t0),
       lines: mainJobs.length + headJobs.length + partyJobs.length, fresh: todo.length,
-      workers, engine: activeEngine(), size: `${main.width}x${main.height}`,
+      workers, engine: activeEngine(), gpu: activeEngine() === 'paddle' && paddleGpu, size: `${main.width}x${main.height}`,
     };
   }
 
-  root.HulinOcr = { process, ocrRegion, ocrBlock, readSheet, findSheetRegion, findBoxColumns, getPool, setEngine, engineInfo };
+  root.HulinOcr = { process, ocrRegion, ocrBlock, readSheet, findSheetRegion, findBoxColumns, getPool, setEngine, engineInfo, resetCache };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

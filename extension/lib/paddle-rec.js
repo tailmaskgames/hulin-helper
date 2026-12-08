@@ -62,14 +62,29 @@
       ban = new Uint8Array(chars.length + 2);
       chars.forEach((c, i) => { if (c in banData.map) ban[i + 1] = 1; });
     }
-    const session = await ort.InferenceSession.create(new Uint8Array(modelBuf), { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+    // opts.providers：例如 ['webgpu']（顯示卡）；預設 ['wasm']（CPU）
+    const providers = opts.providers || ['wasm'];
+    const session = await ort.InferenceSession.create(new Uint8Array(modelBuf), { executionProviders: providers, graphOptimizationLevel: 'all' });
     const inName = session.inputNames[0], outName = session.outputNames[0];
     let checked = false, needSoftmax = false;
+    // 擴充功能用的模型最後加了「擋簡體 → 每步取最大」（ocr-bench/tools/paddle_argmax.py），輸出 hulin_idx／hulin_prob 兩個 [1, T]：
+    // 不用把整張 [T, 1.8 萬類] 的機率表傳回來（顯示卡跑時這一步最花時間），簡體字也已經在模型裡擋掉
+    const fast = session.outputNames.includes('hulin_idx') && session.outputNames.includes('hulin_prob');
 
     async function recognize(img) {
       const t0 = performance.now();
       const { data, W } = toTensorData(img);
       const res = await session.run({ [inName]: new ort.Tensor('float32', data, [1, 3, H, W]) });
+      if (fast) {
+        const idx = res.hulin_idx.data, prob = res.hulin_prob.data;
+        let text = '', sum = 0, n = 0, prev = -1;
+        for (let t = 0; t < idx.length; t++) {
+          const best = Number(idx[t]);
+          if (best !== 0 && best !== prev) { text += best <= chars.length ? chars[best - 1] : ' '; sum += prob[t]; n++; }
+          prev = best;
+        }
+        return { text: text.trim(), conf: n ? Math.round(sum / n * 100) : 0, ms: performance.now() - t0 };
+      }
       const o = res[outName];
       const [, T, C] = o.dims;
       if (C !== chars.length + 2) throw new Error(`字典大小不符：模型 ${C} 類，字典 ${chars.length}+2`);
@@ -89,7 +104,7 @@
       r.ms = performance.now() - t0;
       return r;
     }
-    return { recognize, classes: chars.length + 2 };
+    return { recognize, classes: chars.length + 2, providers };
   }
 
   const api = { create, toTensorData, decode };

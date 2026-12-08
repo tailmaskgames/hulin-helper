@@ -15,17 +15,20 @@ chrome.commands.onCommand.addListener((cmd, tab) => {
 });
 
 // Chrome 限制 captureVisibleTab 每秒最多 2 次（MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND）：
-// 所有截圖排隊、兩次之間至少隔 550 毫秒；還是撞到上限就等一下再試（最多 3 次）
-const CAP_GAP = 550;
-let capChain = Promise.resolve(), lastCapAt = 0;
+// 所有截圖排隊，任何 1 秒內最多 2 次（偵測畫面用的 JPEG 和接著要辨識的 PNG 可以連著截，不用多等）；
+// 還是撞到上限就等一下再試（最多 3 次）
+const CAP_WINDOW = 1050;
+let capChain = Promise.resolve(), capTimes = [0, 0];
 const wait = ms => new Promise(r => setTimeout(r, ms));
-function queuedCapture(windowId) {
+// format：'jpeg'（只用來看畫面有沒有變，編碼／解碼快很多）或 'png'（要辨識文字、量顏色時用，沒有失真）
+function queuedCapture(windowId, format) {
+  const opts = format === 'jpeg' ? { format: 'jpeg', quality: 85 } : { format: 'png' };
   const run = async () => {
     for (let tries = 0; ; tries++) {
-      const gap = lastCapAt + CAP_GAP - Date.now();
+      const gap = capTimes[0] + CAP_WINDOW - Date.now();
       if (gap > 0) await wait(gap);
-      lastCapAt = Date.now();
-      try { return await chrome.tabs.captureVisibleTab(windowId, { format: 'png' }); }
+      capTimes = [capTimes[1], Date.now()];
+      try { return await chrome.tabs.captureVisibleTab(windowId, opts); }
       catch (e) {
         if (tries < 3 && /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota/i.test(String((e && e.message) || e))) { await wait(600); continue; }
         throw e;
@@ -45,7 +48,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // 只截遊戲分頁本身：使用者切到別的分頁時不截
       const [active] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
       if (!active || active.id !== tab.id) return sendResponse({ skipped: true, reason: 'not-active' });
-      const dataUrl = await queuedCapture(tab.windowId);
+      const dataUrl = await queuedCapture(tab.windowId, msg.format);
       sendResponse({ dataUrl });
     } catch (e) {
       const m = String((e && e.message) || e);

@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>小幫手 測速頁</title>
+<style>body{font:14px system-ui;background:#111;color:#ddd;margin:16px}pre{white-space:pre-wrap}button{font-size:14px;margin:4px}</style>
+</head>
+<body>
+<h3>小幫手 測速頁（開發用）</h3>
+<p>網址參數：<code>?ext=/extension/</code>（要測的擴充功能資料夾，預設 /extension/）、<code>&amp;imgs=a.png,b.jpg</code>（/testimgs/ 底下的截圖）。<br>
+結果放在 <code>window.__perf</code>，也印在下面。</p>
+<button id="tess">Tesseract</button><button id="paddle">PaddleOCR</button><button id="cap">截圖格式</button>
+<pre id="out"></pre>
+<script>
+const Q = new URLSearchParams(location.search);
+const EXT = new URL(Q.get('ext') || '/extension/', location.href).href;
+const IMGS = (Q.get('imgs') || 'wide-vote.png,epilogue.png,result.png,left-l6-star.png,live-loot.jpg,mcp-claude-in-chrome-blob-1796490239103-5dsjhr.jpg,mcp-claude-in-chrome-blob-1796490317997-07shkk.jpg,mcp-claude-in-chrome-blob-1796490441198-qbx1ly.jpg').split(',');
+const load = src => new Promise((res, rej) => { const s = document.createElement('script'); s.src = EXT + src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+const out = t => { document.getElementById('out').textContent += t + '\n'; };
+const med = a => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+window.__perf = { ext: EXT };
+const ready = (async () => {
+  for (const f of ['vendor/tesseract/tesseract.min.js', 'lib/preprocess.js', 'lib/regions.js', 'ocr-engine.js']) await load(f);
+  const blobs = await Promise.all(IMGS.map(n => fetch('/testimgs/' + n).then(r => r.blob())));
+  return blobs;
+})();
+const layoutOf = bmp => ({ vw: bmp.width, vh: bmp.height, canvas: { x: 0, y: 0, w: bmp.width, h: bmp.height }, regions: HulinRegions.DEFAULT });
+
+// 每張截圖：冷快取完整 process（含 OCR）、熱快取 process（全部命中快取＝OCR 以外的開銷）、前處理單獨計時
+async function bench(engine, reps) {
+  const blobs = await ready;
+  const O = HulinOcr, opts = { force: true, key: 'bench', base: EXT, blob: false };
+  O.setEngine(engine);
+  // 先載入模型（不算在時間裡）
+  const warm = await createImageBitmap(blobs[0]);
+  await O.process(warm, layoutOf(warm), opts);
+  const rows = [], texts = {};
+  for (let i = 0; i < blobs.length; i++) {
+    const bmp = await createImageBitmap(blobs[i]);
+    const L = layoutOf(bmp);
+    const cold = [], hot = [], pre = [];
+    let r;
+    for (let k = 0; k < reps; k++) {
+      O.resetCache();
+      let t = performance.now();
+      r = await O.process(bmp, L, opts);
+      cold.push(performance.now() - t);
+      t = performance.now();
+      await O.process(bmp, L, opts);
+      hot.push(performance.now() - t);
+    }
+    // 前處理（主畫面範圍：裁切 → 黑白化 → 切行）
+    const R = L.regions.main, c = new OffscreenCanvas(Math.round((R.x1 - R.x0) * bmp.width), Math.round((R.y1 - R.y0) * bmp.height));
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(bmp, R.x0 * bmp.width, R.y0 * bmp.height, c.width, c.height, 0, 0, c.width, c.height);
+    const id = g.getImageData(0, 0, c.width, c.height), img = { data: id.data, width: c.width, height: c.height };
+    for (let k = 0; k < reps; k++) {
+      const t = performance.now();
+      const o = HulinPre.toOcrImage(img, { targetWidth: 1800 });
+      HulinPre.segmentLines(o);
+      pre.push(performance.now() - t);
+    }
+    texts[IMGS[i]] = [...r.main, ...r.header, ...r.party].map(l => l.text);
+    rows.push({ img: IMGS[i], lines: r.lines, cold: Math.round(med(cold)), hot: Math.round(med(hot)), pre: Math.round(med(pre)) });
+  }
+  const sum = k => rows.reduce((a, r) => a + r[k], 0);
+  const res = { engine, rows, total: { cold: sum('cold'), hot: sum('hot'), pre: sum('pre'), lines: sum('lines') }, texts };
+  __perf[engine] = res;
+  out(`== ${engine}（${EXT}）每張取 ${reps} 次中位數 ==`);
+  rows.forEach(r => out(`${r.img.slice(-18).padEnd(18)} ${String(r.lines).padStart(3)} 行  冷 ${String(r.cold).padStart(5)} ms  熱 ${String(r.hot).padStart(4)} ms  前處理 ${String(r.pre).padStart(4)} ms`));
+  out(`合計 ${res.total.lines} 行  冷 ${res.total.cold} ms  熱 ${res.total.hot} ms  前處理 ${res.total.pre} ms`);
+  return res;
+}
+
+// 截圖格式：模擬 captureVisibleTab 的「編碼 → dataURL → 內容腳本解碼成 ImageBitmap」（放大到 1920 寬）
+async function capBench(reps) {
+  const blobs = await ready;
+  const src = await createImageBitmap(blobs[0]);
+  const W = 1920, H = Math.round(src.height * W / src.width);
+  const c = new OffscreenCanvas(W, H); c.getContext('2d').drawImage(src, 0, 0, W, H);
+  const res = {};
+  for (const [name, type, q] of [['png', 'image/png'], ['jpeg92', 'image/jpeg', 0.92], ['jpeg80', 'image/jpeg', 0.8]]) {
+    const enc = [], dec = []; let size = 0;
+    for (let k = 0; k < reps; k++) {
+      let t = performance.now();
+      const b = await c.convertToBlob({ type, quality: q });
+      const url = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
+      enc.push(performance.now() - t); size = url.length;
+      t = performance.now();
+      const bm = await createImageBitmap(await (await fetch(url)).blob());
+      const oc = new OffscreenCanvas(8, 8); oc.getContext('2d').drawImage(bm, 0, 0, 8, 8); oc.getContext('2d').getImageData(0, 0, 1, 1); // 強制真的解碼
+      bm.close();
+      dec.push(performance.now() - t);
+    }
+    res[name] = { enc: Math.round(med(enc)), dec: Math.round(med(dec)), kb: Math.round(size / 1024) };
+    out(`${name.padEnd(7)} 編碼 ${res[name].enc} ms  解碼 ${res[name].dec} ms  dataURL ${res[name].kb} KB（${W}×${H}）`);
+  }
+  __perf.cap = res;
+  return res;
+}
+// 跟 ?ext=/orig/ 那次（存在 localStorage）比辨識文字：優化不該改變結果
+function saveOrig() { localStorage.setItem('orig', JSON.stringify({ tesseract: __perf.tesseract, paddle: __perf.paddle })); }
+function cmp(eng) {
+  const o = JSON.parse(localStorage.getItem('orig') || '{}')[eng], n = __perf[eng];
+  if (!o || !n) return null;
+  const diff = [];
+  for (const k in o.texts) if (o.texts[k].join('\n') !== (n.texts[k] || []).join('\n')) diff.push({ k, o: o.texts[k], n: n.texts[k] });
+  return { same: Object.keys(o.texts).length - diff.length, diff, before: o.total, after: n.total };
+}
+document.getElementById('tess').onclick = () => bench('tesseract', 3);
+document.getElementById('paddle').onclick = () => bench('paddle', 3);
+document.getElementById('cap').onclick = () => capBench(5);
+</script>
+</body>
+</html>

@@ -33,7 +33,9 @@
     avoidDecimal: true, badLevels: ['管道夢境', '恐怖旅館'], autoCraft: true,
     compact: true,   // 精簡模式：一行一項＋圖示、色條，理由點開才看
     build: 'solo',   // 流派：solo 單人求生／support 多人輔助／combat 戰鬥（影響購買優先度與升級配點建議）
-    ocrEngine: 'tesseract',   // 文字辨識：tesseract（舊版）／paddle（PaddleOCR，比較準）
+    // 頁籤、路線速查（目標房間、手動指定的出發層、開背包時的懸浮窗）、習慣學習
+    tab: 'main', routeTarget: '', routeQuest: '', routeFrom: '', routeFloat: true, floatPos: null, learnOn: true,
+    ocrEngine: 'tesseract',   // 文字辨識：tesseract（舊版）／paddle（PaddleOCR，比較準；能用顯示卡就用）／paddle-cpu（PaddleOCR 只用 CPU）
   };
   let S = JSON.parse(JSON.stringify(DEFAULTS));
   let busy = false, timer = null, lastRes = null, lastRaw = null, statusMsg = '等待分析…', statusKind = '';
@@ -53,7 +55,42 @@
   let runs = [], curRun = null, runSaveT = null;
   // 這場戰鬥已經放過的技能（「每戰一次」用）：離開戰鬥（回到一般選項／商店）就清掉
   let skillUse = {}, skillMenuOpens = 0, skillMenuShut = false;
-  const advCtx = () => Object.assign({}, S, { vitals, usedSkills: skillUse, skillMenuShut, prevKind: lastRes && lastRes.kind });
+  // 習慣學習的紀錄（chrome.storage.local 的 hulinLearn）、最近幾次量到的血量／理智、最近幾個畫面的文字（猜一局怎麼結束用）
+  let LM = null, learnSaveT = null, vitLog = [], recentText = [], invSnap = null, invShopMark = 0, lastPickSig = '';
+  // 目前在哪一層（攻略資料庫的樓層 id）、背包是不是開著
+  let curLevelId = '', invOpen = false, floatShut = false;
+  const Learn = () => globalThis.HulinLearn;
+  const Route = () => (globalThis.HulinRoute && globalThis.HulinRoute.ready ? globalThis.HulinRoute : null);
+  const routeOpts = () => ({ avoid: S.badLevels || [], avoidDecimal: S.avoidDecimal });
+  const fromLevel = () => S.routeFrom || curLevelId || '';
+  // 往目標的下一步（給選項分析標 🎯 用）：同一組（出發層、目標、避開清單）只算一次
+  let nextCache = { k: '', v: null };
+  function routeNextNow() {
+    const R = Route(), from = fromLevel(), to = S.routeTarget;
+    if (!R || !from || !to || from === to) return null;
+    const k = [from, to, (S.badLevels || []).join(','), S.avoidDecimal].join('|');
+    if (nextCache.k !== k) nextCache = { k, v: R.nextHops(from, to, routeOpts()) };
+    return nextCache.v;
+  }
+  const learnFn = () => (LM && S.learnOn !== false && Learn() ? (id, x, o) => Learn().itemMult(LM, id, x, o) : null);
+  const useBoost = () => (LM && S.learnOn !== false && Learn() ? Learn().useBoost(LM) : 0);
+  function saveLearn() { clearTimeout(learnSaveT); learnSaveT = setTimeout(() => { if (LM) chrome.storage.local.set({ hulinLearn: LM }).catch(() => {}); }, 1200); }
+  const learnM = () => (LM && S.learnOn !== false && Learn() ? LM : null);
+  // 身上有哪幾類東西（水、食物、回體力、回理智、武器、膠帶、能治的狀態）；沒讀過背包＝不知道
+  function learnHas() {
+    const L = Learn(), H = globalThis.HulinShop;
+    const inv = S.inv && (S.invFor === (S.charName || '') || similarName(S.invFor, S.charName)) ? S.inv : null;
+    return L ? L.haves(inv, H && H.ready ? H.item : null) : null;
+  }
+  const learnEnv = () => ({ vitals: vitals || {}, has: learnHas() });
+  const advCtx = () => Object.assign({}, S, { vitals, usedSkills: skillUse, skillMenuShut, prevKind: lastRes && lastRes.kind,
+    learn: learnM(), has: learnM() ? learnHas() : null, fleeAt: learnM() ? Learn().fleeAt(LM) : undefined, routeNext: routeNextNow() });
+  // 記下這一步選了什麼（一局結束時回頭看）：i＝lastRes.options 的第幾個
+  function logStep(i) {
+    const L = Learn();
+    if (!L || !LM || !curRun || !lastRes || i < 0 || !lastRes.options[i]) return;
+    try { curRun.steps = L.pushStep(curRun.steps || [], L.makeStep(lastRes, i, learnEnv())); saveRuns(); } catch (e) { console.warn('[後室小幫手] 記錄選擇', e); }
+  }
 
   // ---------- 儲存 ----------
   function save() { chrome.storage.local.set({ hulinSettings: S }); }
@@ -67,6 +104,8 @@
     applyModeFlags();
     globalThis.HulinOcr.setEngine(S.ocrEngine);
     try { const r = await chrome.storage.local.get('hulinRuns'); runs = Array.isArray(r.hulinRuns) ? r.hulinRuns : []; } catch (e) { runs = []; }
+    try { const r = await chrome.storage.local.get('hulinLearn'); LM = Learn() ? Learn().fix(r.hulinLearn) : null; } catch (e) { LM = Learn() ? Learn().create() : null; }
+    if (!['main', 'route', 'avoid', 'learn'].includes(S.tab)) S.tab = 'main';
     curRun = runs.length && !runs[runs.length - 1].end ? runs[runs.length - 1] : null;
     // 上次沒正常結束、又已經超過 30 分鐘沒動靜（關掉分頁之類）：算中斷
     if (curRun) { const lt = curRun.ev.length ? curRun.ev[curRun.ev.length - 1].t : curRun.start; if (Date.now() - lt > 1800000) { curRun.end = lt; curRun.reason = '中斷'; curRun = null; chrome.storage.local.set({ hulinRuns: runs }); } }
@@ -87,149 +126,253 @@
 
   shadow.innerHTML = `
 <style>
-  :host { all: initial; }
-  .panel { position: fixed; width: 360px; max-height: 70vh; display: flex; flex-direction: column;
-    background: rgba(24, 20, 12, 0.94); color: #eadfc4; border: 1px solid #8a7432; border-radius: 10px;
-    box-shadow: 0 6px 24px rgba(0,0,0,.55); font: 13px/1.5 "Microsoft JhengHei","Noto Sans TC",sans-serif; }
-  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; padding: 6px 8px; cursor: move; user-select: none;
-    background: #3b3214; border-radius: 10px 10px 0 0; border-bottom: 1px solid #6b5a22; }
-  .bar b { flex: 1; min-width: 0; color: #f3d36b; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .bar button { white-space: nowrap; padding: 2px 6px; }
-  .bar .brk { flex-basis: 100%; height: 0; }
-  .bar .row2 { display: flex; gap: 6px; align-items: center; width: 100%; }
-  .bar .row2 .modes { flex: 1; } .bar .row2 .modes button { flex: 1; }
-  button { font: inherit; color: #eadfc4; background: #574a1d; border: 1px solid #8a7432; border-radius: 6px;
-    padding: 2px 8px; cursor: pointer; }
-  button:hover { background: #6d5c24; }
-  button.on { background: #3f6b2a; border-color: #6fae4a; }
-  .body { overflow-y: auto; padding: 8px 10px; }
-  .status { font-size: 12px; color: #b9ab86; margin-bottom: 6px; }
-  .status.err { color: #ff9b85; }
-  .sec { margin: 8px 0; }
-  .sec h4 { margin: 0 0 4px; font-size: 13px; color: #f3d36b; }
-  .sum { background: #2f3b1c; border: 1px solid #5d7a32; border-radius: 6px; padding: 6px 8px; font-weight: bold; }
-  .opt { border: 1px solid #4a3f1c; border-radius: 6px; padding: 5px 7px; margin: 4px 0; background: #221d10; }
-  .opt.best { border-color: #e0b93c; background: #3a3112; }
-  .opt .t { font-weight: bold; }
-  .opt .c { font-size: 12px; margin-top: 2px; }
-  .n { font-size: 12px; margin-top: 2px; }
-  .gd { color: #b9d3ff; }
-  .good { color: #9fe07a; } .bad { color: #ff9b85; } .mid { color: #f3d36b; } .dim { color: #a3977a; }
-  .p-hi { color: #9fe07a; font-weight: bold; } .p-mid { color: #f3d36b; font-weight: bold; } .p-lo { color: #ff9b85; font-weight: bold; }
-  ul { margin: 0; padding-left: 18px; } li { margin: 1px 0; }
-  .prog { height: 6px; background: #3a3220; border-radius: 3px; overflow: hidden; margin-top: 3px; }
-  .prog i { display: block; height: 100%; background: #e0b93c; }
-  pre { white-space: pre-wrap; font-size: 11px; color: #c9bd9c; background: #15120a; padding: 6px; border-radius: 6px; max-height: 200px; overflow: auto; }
-  .set label { display: block; margin: 6px 0 2px; color: #f3d36b; }
-  .set input[type=text], .set textarea { width: 100%; box-sizing: border-box; background: #15120a; color: #eadfc4;
-    border: 1px solid #6b5a22; border-radius: 5px; padding: 3px 5px; font: inherit; }
-  .set textarea { height: 80px; font-size: 12px; }
-  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 8px; }
-  .stats span { display: flex; align-items: center; gap: 4px; }
-  .stats input { width: 42px; background: #15120a; color: #eadfc4; border: 1px solid #6b5a22; border-radius: 5px; padding: 2px 4px; font: inherit; }
-  .hint { font-size: 11px; color: #a3977a; }
+  /* 設計：後室的三樣東西 —— 濕地毯（底色）、壁紙黃（重點）、日光燈（文字）。
+     重點只放一個地方：目前頁籤底下那條會發亮的「燈管」。其餘保持安靜：少框線，用深淺分層，推薦的那一列用左邊一條黃線標出來。 */
+  :host { all: initial;
+    --carpet: #17160f; --wall: #211f15; --wall2: #2c291b; --seam: #3f3a26;
+    --paper: #d8c35a; --tube: #f4f1d8; --dust: #a39c7c;
+    --ok: #93cf6e; --warn: #e9b949; --bad: #f08570; --info: #93c4ea;
+    --font: "Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","PingFang TC",sans-serif; }
+  .panel { position: fixed; width: 360px; max-height: 72vh; display: flex; flex-direction: column;
+    background: var(--carpet); color: var(--tube); border: 1px solid var(--seam); border-radius: 12px;
+    box-shadow: 0 10px 32px rgba(0,0,0,.6); font: 13px/1.55 var(--font); font-variant-numeric: tabular-nums; }
   .hidden { display: none !important; }
-  /* 精簡模式 */
-  .hud { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 4px; font-size: 12px; }
-  .hud .fl { flex: 1 1 100%; color: #f3d36b; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .vb { display: inline-flex; align-items: center; gap: 3px; }
-  .mb { display: inline-block; width: 46px; height: 7px; background: #3a3220; border-radius: 4px; overflow: hidden; }
+
+  /* 標題列：名稱、模式、工具 */
+  .bar { display: flex; align-items: center; gap: 6px; padding: 7px 8px 7px 12px; cursor: move; user-select: none; }
+  .bar b { flex: 1; min-width: 0; color: var(--paper); font-size: 13px; letter-spacing: .04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  button { font: inherit; color: var(--tube); background: var(--wall2); border: 1px solid var(--seam); border-radius: 6px; padding: 3px 9px; cursor: pointer; }
+  button:hover { border-color: var(--dust); }
+  button:focus-visible, .inp:focus-visible, summary:focus-visible, .chip:focus-visible { outline: 2px solid var(--paper); outline-offset: 1px; }
+  button.on { background: rgba(216,195,90,.16); border-color: var(--paper); color: var(--paper); }
+  button.pri { background: var(--paper); border-color: var(--paper); color: #1b1905; font-weight: bold; }
+  button.pri:hover { filter: brightness(1.08); }
+  .bar .ib { background: transparent; border-color: transparent; padding: 2px 5px; border-radius: 6px; }
+  .bar .ib:hover, .bar .ib.on { background: var(--wall2); border-color: var(--seam); }
+  .modes { display: flex; background: var(--wall); border: 1px solid var(--seam); border-radius: 8px; padding: 2px; gap: 2px; }
+  .modes button { border: 0; background: transparent; border-radius: 6px; padding: 2px 9px; color: var(--dust); white-space: nowrap; }
+  .modes button:hover { color: var(--tube); }
+  .modes button.on { background: var(--paper); color: #1b1905; font-weight: bold; }
+  .modes #mAuto.on { background: var(--ok); }
+
+  /* 頁籤：目前那一頁底下是一條發亮的燈管 */
+  .tabs { display: flex; padding: 0 6px; border-bottom: 1px solid var(--seam); }
+  .tabs button { flex: 1; position: relative; border: 0; border-radius: 0; background: transparent; color: var(--dust); padding: 6px 2px 8px; white-space: nowrap; }
+  .tabs button:hover { color: var(--tube); border-color: transparent; }
+  .tabs button.on { color: var(--tube); background: transparent; }
+  .tabs button.on::after { content: ""; position: absolute; left: 14%; right: 14%; bottom: -1px; height: 2px; border-radius: 2px;
+    background: var(--tube); box-shadow: 0 0 6px 1px rgba(244,241,216,.7), 0 0 14px 3px rgba(216,195,90,.45); }
+  .tabs .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--bad); margin-left: 3px; vertical-align: middle; }
+
+  .body { overflow-y: auto; padding: 10px 12px; scrollbar-width: thin; scrollbar-color: var(--seam) transparent; }
+  .foot { padding: 4px 12px 6px; border-top: 1px solid var(--seam); }
+  .status { font-size: 11px; color: var(--dust); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .status.err { color: var(--bad); white-space: normal; }
+
+  /* 文字的顏色 */
+  .good { color: var(--ok); } .bad { color: var(--bad); } .mid { color: var(--warn); } .dim { color: var(--dust); } .gd { color: var(--info); }
+  .p-hi { color: var(--ok); font-weight: bold; } .p-mid { color: var(--warn); font-weight: bold; } .p-lo { color: var(--bad); font-weight: bold; }
+  .hint { font-size: 11px; color: var(--dust); line-height: 1.5; }
+  .n { font-size: 12px; margin-top: 2px; }
+  .line1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  ul { margin: 2px 0; padding-left: 18px; } li { margin: 1px 0; }
+  pre { white-space: pre-wrap; font-size: 11px; color: var(--dust); background: #0f0e09; padding: 6px; border-radius: 6px; max-height: 200px; overflow: auto; }
+
+  /* 區塊 */
+  .sec { margin: 10px 0 0; }
+  .sec h4 { margin: 0 0 4px; font-size: 12px; font-weight: bold; color: var(--dust); display: flex; align-items: center; gap: 6px; }
+  .sum { background: var(--wall); border-left: 3px solid var(--paper); border-radius: 0 6px 6px 0; padding: 5px 9px; font-weight: bold; margin: 6px 0; }
+  .playmsg { background: rgba(147,196,234,.1); border-left: 3px solid var(--info); border-radius: 0 6px 6px 0; padding: 5px 9px; margin-bottom: 6px; color: var(--info); font-size: 12px; }
+  .warnbox { background: rgba(240,133,112,.1); border-left: 3px solid var(--bad); border-radius: 0 6px 6px 0; padding: 5px 9px; margin: 6px 0; color: #ffd0c5; font-size: 12px; }
+  .goalbox { background: rgba(147,196,234,.1); border-left: 3px solid var(--info); border-radius: 0 6px 6px 0; padding: 5px 9px; margin: 6px 0; color: #d3e8f8; font-size: 12px; }
+  .prog { height: 5px; background: var(--wall2); border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  .prog i { display: block; height: 100%; background: var(--paper); }
+
+  /* 狀態列（樓層、體力、理智…） */
+  .hud { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; font-size: 12px; }
+  .hud .fl { flex: 1 1 100%; display: flex; align-items: baseline; gap: 8px; color: var(--tube); font-weight: bold; font-size: 14px; }
+  .hud .fl .line1 { flex: 1; min-width: 0; }
+  .hud .who { flex: none; max-width: 40%; font-size: 12px; font-weight: normal; color: var(--dust); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vb { display: inline-flex; align-items: center; gap: 3px; color: var(--dust); }
+  .mb { display: inline-block; width: 26px; height: 5px; background: var(--wall2); border-radius: 3px; overflow: hidden; }
   .mb i { display: block; height: 100%; }
-  .badge { font-size: 11px; border-radius: 4px; padding: 0 4px; margin-left: 4px; border: 1px solid currentColor; font-weight: normal; }
-  details.row { border: 1px solid #4a3f1c; border-radius: 6px; margin: 3px 0; background: #221d10; }
-  details.row.best { border-color: #e0b93c; background: #3a3112; }
-  details.row > summary { display: flex; align-items: center; gap: 5px; padding: 3px 6px; cursor: pointer; list-style: none; }
+  .badge { font-size: 11px; border-radius: 4px; padding: 0 5px; margin-left: 6px; border: 1px solid currentColor; font-weight: normal; vertical-align: 1px; }
+
+  /* 一列一個選項／商品：推薦的那一列左邊有黃線 */
+  details.row, .opt { border-left: 3px solid transparent; border-radius: 0 6px 6px 0; margin: 3px 0; background: var(--wall); }
+  details.row.best, .opt.best { border-left-color: var(--paper); background: var(--wall2); }
+  details.row.avoid { border-left-color: var(--bad); }
+  details.row > summary { display: flex; align-items: center; gap: 6px; padding: 4px 8px 4px 6px; cursor: pointer; list-style: none; }
   details.row > summary::-webkit-details-marker { display: none; }
-  details.row[open] > summary { border-bottom: 1px dashed #4a3f1c; }
-  details.row .why { padding: 3px 7px 5px; font-size: 12px; }
+  details.row > summary:hover { background: rgba(244,241,216,.04); }
+  details.row .why { padding: 2px 9px 7px 30px; font-size: 12px; color: var(--dust); }
+  details.row .why .n { margin-top: 1px; }
+  .opt { padding: 5px 9px; } .opt .t { font-weight: bold; } .opt .c { font-size: 12px; margin-top: 2px; }
   .ic { width: 18px; text-align: center; flex: none; }
   .tt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .sp { font-size: 11px; color: #a3977a; flex: none; }
+  details.row.best .tt { font-weight: bold; }
+  .sp { font-size: 11px; color: var(--dust); flex: none; }
   .mk { font-size: 11px; flex: none; }
-  .pill { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 46px; height: 17px;
-    border-radius: 9px; background: #3a3220; overflow: hidden; font-size: 11px; }
+  .pill { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 44px; height: 16px;
+    border-radius: 8px; background: var(--carpet); overflow: hidden; font-size: 11px; font-weight: normal; }
   .pill i { position: absolute; left: 0; top: 0; bottom: 0; }
-  .pill b { position: relative; color: #fff; text-shadow: 0 0 2px #000, 0 0 2px #000; }
-  .pill.p-hi i, .mb i.p-hi { background: #3f7a2a; } .pill.p-mid i, .mb i.p-mid { background: #8a6d1a; } .pill.p-lo i, .mb i.p-lo { background: #8a3326; }
-  .pill.p-hi, .pill.p-mid, .pill.p-lo { font-weight: normal; }
-  details.fold > summary { cursor: pointer; font-size: 12px; color: #c9bd9c; }
-  .line1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .modes { display: flex; } .modes button { border-radius: 0; margin-left: -1px; padding: 2px 6px; }
-  .modes button:first-child { border-radius: 6px 0 0 6px; } .modes button:last-child { border-radius: 0 6px 6px 0; }
+  .pill b { position: relative; color: #fff; text-shadow: 0 0 2px #000, 0 0 2px #000; font-weight: normal; }
+  .pill.p-hi i, .mb i.p-hi { background: #4f8a36; } .pill.p-mid i, .mb i.p-mid { background: #a07f1e; } .pill.p-lo i, .mb i.p-lo { background: #a8483a; }
+  details.fold { margin-top: 4px; }
+  details.fold > summary { cursor: pointer; font-size: 12px; color: var(--dust); }
+  details.fold > summary:hover { color: var(--tube); }
+
+  /* 卡片（路線、避開、習慣頁） */
+  .card { background: var(--wall); border-radius: 8px; padding: 8px 10px; margin: 0 0 8px; }
+  .card h5 { margin: 0 0 6px; font-size: 13px; color: var(--paper); display: flex; align-items: baseline; gap: 6px; }
+  .card h5 .sub { font-weight: normal; color: var(--dust); font-size: 11px; margin-left: auto; text-align: right; }
+  .inp, .set input[type=text], .set input[type=number], .set textarea, .set select {
+    box-sizing: border-box; background: #0f0e09; color: var(--tube); border: 1px solid var(--seam); border-radius: 6px; padding: 4px 8px; font: inherit; }
+  .inp { width: 100%; } .inp:focus, .set input:focus, .set textarea:focus, .set select:focus { outline: none; border-color: var(--paper); }
+  .inp::placeholder, .set textarea::placeholder { color: #6f6a54; }
+  .inrow { display: flex; gap: 6px; } .inrow .inp { flex: 1; min-width: 0; }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--seam); border-radius: 999px; padding: 1px 9px; font-size: 12px;
+    background: var(--wall2); color: var(--tube); cursor: pointer; max-width: 100%; }
+  .chip:hover { border-color: var(--dust); }
+  .chip.red { border-color: rgba(240,133,112,.6); background: rgba(240,133,112,.12); color: #ffd0c5; }
+  .chip.gold { border-color: var(--paper); background: rgba(216,195,90,.14); color: var(--paper); }
+  .chip.on { border-color: var(--ok); background: rgba(147,207,110,.14); color: var(--ok); }
+  .chip .x { color: var(--dust); } .chip .badge { margin-left: 2px; }
+  .step { display: grid; grid-template-columns: 18px 1fr; gap: 0 8px; margin: 7px 0 0; }
+  .step .no { width: 18px; height: 18px; border-radius: 50%; background: var(--wall2); color: var(--paper); font-size: 11px; display: flex; align-items: center; justify-content: center; margin-top: 2px; }
+  .step .to { font-weight: bold; }
+  .step .how { font-size: 12px; color: var(--info); }
+  .step .bits, .bits { font-size: 11px; color: var(--dust); }
+  .bar2 { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--wall2); margin: 4px 0 6px; }
+  .bar2 i { display: block; height: 100%; }
+  .kv { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; margin: 2px 0; }
+  .kv .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+  /* 失敗模式：名稱＋權重條 */
+  .pt { margin: 7px 0 0; }
+  .pt .ph { display: flex; align-items: baseline; gap: 8px; font-size: 12px; }
+  .pt .ph b { flex: 1; min-width: 0; font-weight: normal; color: var(--tube); }
+  .pt .ph span { color: var(--dust); font-size: 11px; white-space: nowrap; }
+  .pt .pm { height: 4px; background: var(--wall2); border-radius: 2px; overflow: hidden; margin: 3px 0 2px; }
+  .pt .pm i { display: block; height: 100%; background: var(--warn); }
+
+  /* 設定頁 */
+  .set details.grp { background: var(--wall); border-radius: 8px; margin: 0 0 6px; }
+  .set details.grp > summary { cursor: pointer; padding: 6px 10px; color: var(--paper); font-weight: bold; list-style: none; display: flex; align-items: center; }
+  .set details.grp > summary::-webkit-details-marker { display: none; }
+  .set details.grp > summary::after { content: "＋"; margin-left: auto; color: var(--dust); font-weight: normal; }
+  .set details.grp[open] > summary::after { content: "－"; }
+  .set .gb { padding: 0 10px 9px; }
+  .set label { display: block; margin: 7px 0 3px; color: var(--tube); }
+  .set label.ck { display: flex; align-items: flex-start; gap: 6px; margin: 6px 0 0; cursor: pointer; }
+  .set label.ck input { margin: 3px 0 0; accent-color: var(--paper); flex: none; }
+  .set .sub { margin: 2px 0 0 20px; }
+  .set input[type=text], .set textarea, .set select { width: 100%; }
+  .set input[type=number] { width: 52px; padding: 2px 5px; }
+  .set textarea { height: 70px; font-size: 12px; resize: vertical; }
+  .set input[type=range] { width: 100%; accent-color: var(--paper); }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 8px; }
+  .stats span { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .acts { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 7px; }
+  .savebar { position: sticky; bottom: -10px; display: flex; gap: 6px; padding: 8px 0 2px; background: linear-gradient(to top, var(--carpet) 70%, transparent); }
+  input[type=checkbox] { accent-color: var(--paper); }
+
+  /* 遊戲畫面上的標籤與懸浮窗 */
   .tag { position: fixed; pointer-events: none; transform: translateY(-50%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    font: 12px/1.4 "Microsoft JhengHei","Noto Sans TC",sans-serif; padding: 2px 8px; border-radius: 5px; color: #eadfc4;
-    background: rgba(16,13,6,.9); border: 1px solid #6b5a22; box-shadow: 0 1px 5px rgba(0,0,0,.6); }
-  .tag.best { border-color: #e0b93c; background: rgba(58,49,18,.95); color: #ffe9a0; }
+    font: 12px/1.4 var(--font); padding: 2px 9px; border-radius: 999px; color: var(--tube);
+    background: rgba(23,22,15,.92); border: 1px solid var(--seam); box-shadow: 0 2px 8px rgba(0,0,0,.6); }
+  .tag.best { border-color: var(--paper); color: #fff3b8; }
+  .tag.avoid { border-color: var(--bad); color: #ffd0c5; }
+  .tag.goal { border-color: var(--info); color: #d3e8f8; }
   .tag.card { transform: none; }
-  .playmsg { background: #1f3346; border: 1px solid #4b7aa3; border-radius: 6px; padding: 5px 8px; margin-bottom: 6px; color: #cfe6ff; }
+  .float { position: fixed; width: 300px; max-height: 44vh; display: flex; flex-direction: column; background: var(--carpet); color: var(--tube);
+    border: 1px solid var(--info); border-radius: 12px; box-shadow: 0 10px 32px rgba(0,0,0,.6); font: 12px/1.55 var(--font); }
+  .float .fh { display: flex; align-items: center; gap: 6px; padding: 5px 6px 5px 11px; cursor: move; color: var(--info); font-weight: bold; user-select: none; border-bottom: 1px solid var(--seam); }
+  .float .fh button { padding: 0 6px; background: transparent; border-color: transparent; color: var(--dust); }
+  .float .fb { padding: 7px 11px 9px; overflow-y: auto; }
+  .float .card { background: transparent; padding: 0; margin: 6px 0 0; } .float .card h5 { color: var(--tube); margin-bottom: 0; }
+  @media (prefers-reduced-motion: no-preference) { .tabs button.on::after { transition: box-shadow .25s; } details.row, .chip, button { transition: border-color .12s, background-color .12s; } }
 </style>
 <div id="ov"></div>
+<div class="float hidden" id="rf"><div class="fh" id="rfh"><span style="flex:1">往目標的路</span><button id="rfx" title="關掉（下次開背包再出現）">✕</button></div><div class="fb" id="rfb"></div></div>
 <div class="panel">
   <div class="bar" id="bar">
     <b>後室小幫手</b>
-    <button id="ref" title="查詢：委託攻略、結局速查、怪物前綴詞條、弱點抗性、合成配方（開新分頁）">📚</button>
-    <button id="cmp" title="切換精簡／詳細顯示">≡</button>
-    <button id="cfg" title="設定">⚙</button>
-    <button id="min" title="收合">—</button>
-    <span class="brk"></span>
-    <span class="row2">
-      <button id="go" title="立即分析一次（Alt+Q）">🔍 分析</button>
-      <span class="modes">
-        <button id="mHint" title="提示：畫面一變就分析，在遊戲畫面的選項旁、商品上標出可能的結果與推薦（不會幫你點）">💡 提示</button>
-        <button id="mAuto" title="全自動：自動選所有選項、在商店買東西、吃喝、合成，一局結束自動開下一局（倒數幾秒，可以隨時切回提示）">🤖 全自動</button>
-      </span>
+    <span class="modes">
+      <button id="mHint" title="提示：自動分析並在遊戲畫面上標出結果，不幫你點">提示</button>
+      <button id="mAuto" title="全自動：幫你選選項、買東西、吃喝、合成，結束後開下一局">全自動</button>
     </span>
+    <button class="ib" id="go" title="立即分析（Alt+Q）">🔍</button>
+    <button class="ib" id="ref" title="查詢頁：委託、結局、怪物、配方">📚</button>
+    <button class="ib" id="cfg" title="設定">⚙</button>
+    <button class="ib" id="min" title="收合">—</button>
+  </div>
+  <div class="tabs" id="tabs">
+    <button data-tab="main" title="目前畫面的選項與商店建議">分析</button>
+    <button data-tab="route" title="想去哪個房間、怎麼走">路線</button>
+    <button data-tab="avoid" title="不想去的房間或關鍵字">避開<span class="dot hidden" id="avoidDot"></span></button>
+    <button data-tab="learn" title="從你的紀錄學到什麼">習慣</button>
   </div>
   <div class="body" id="body">
-    <div class="status" id="status"></div>
+    <div id="vMain">
     <div class="playmsg hidden" id="playmsg"></div>
-    <div class="hidden" id="syncBox" style="margin-bottom:6px"><button id="syncBtn" style="width:100%" title="會按 B 開背包，讀角色屬性和身上的東西，讀完再關">📋 需要同步角色資訊（點一下開背包讀取）</button></div>
+    <div class="hidden" id="syncBox" style="margin-bottom:6px"><button class="pri" id="syncBtn" style="width:100%" title="按 B 開背包，讀屬性和身上的東西，讀完關上">同步角色資訊</button></div>
     <div id="out"></div>
+    </div>
+    <div id="vRoute" class="hidden"></div>
+    <div id="vAvoid" class="hidden"></div>
+    <div id="vLearn" class="hidden"></div>
     <div class="set hidden" id="set">
-      <label style="margin-top:0"><input type="checkbox" id="offOn"> ⏻ 關閉小幫手分析（只在按「🔍 分析」或 Alt+Q 時才分析）</label>
-      <label>角色名稱（會從右上角隊伍卡的「（你）」自動偵測）</label>
-      <input type="text" id="charName" placeholder="自動偵測中…">
-      <label>屬性加值（選填；空白＝讓它從擲骰紀錄自己學）</label>
-      <div class="stats" id="stats"></div>
-      <div class="hint" id="learnedTxt"></div>
-      <label>自訂規則（一行一條：關鍵字1,關鍵字2 | 分數 | 說明）</label>
-      <textarea id="rules" placeholder="施工中 | -1 | 上次進去被困住&#10;販賣機,商店 | 1 | 可以補給"></textarea>
-      <div style="margin-top:6px;display:flex;gap:6px;align-items:center">
-        <button id="readSheet">📋 讀取角色屬性</button><span class="hint">（會自動按 B 開背包、讀完再關）</span>
-      </div>
-      <label><input type="checkbox" id="autoSheet"> 缺角色屬性時同步（全自動：自動開背包讀；提示：顯示「需要同步」按鈕）</label>
-      <label><input type="checkbox" id="compactOn"> ≡ 精簡模式（一行一項、圖示＋色條，點一下展開理由）</label>
-      <label><input type="checkbox" id="overlayOn"> 在遊戲畫面上標出選項結果與推薦商品（提示／全自動模式）</label>
-      <label>流派（影響商店優先度、開局裝備與升級配點順序）：
-        <select id="build"><option value="solo">單人求生（敏捷→感知→智力…）</option><option value="support">多人輔助（魅力→感知→智力…）</option><option value="combat">戰鬥（力量→敏捷→體質…）</option></select></label>
-      <label>文字辨識引擎：
-        <select id="ocrEngine"><option value="tesseract">Tesseract（舊版）</option><option value="paddle">PaddleOCR（新版，比較準；第一次載入多等幾秒）</option></select></label>
-      <label><input type="checkbox" id="autoBuy"> 🤖 全自動時也在商店自動購買（依背包狀態排優先度）</label>
-      <label><input type="checkbox" id="autoLoop"> 🤖 全自動時一局結束自動「回到大廳」→「準備好了」→「開始冒險」</label>
-      <label><input type="checkbox" id="dangerPause"> ⏸ 全自動時遇到危險就暫停（切回「提示」）：</label>
-      <div class="hint" style="margin-left:18px">HP ≤ <input type="number" id="dangerHp" min="0" max="90" style="width:42px">%　理智 ≤ <input type="number" id="dangerSan" min="0" max="90" style="width:42px">%　畫面 <input type="number" id="stuckSec" min="30" max="1800" step="30" style="width:52px"> 秒沒變</div>
-      <label><input type="checkbox" id="autoUse"> 🍞 全自動時自動吃喝、用道具（開背包按「吃／喝／使用」）：</label>
-      <div class="hint" style="margin-left:18px">HP ≤ <input type="number" id="useHp" min="0" max="95" style="width:42px">%　理智 ≤ <input type="number" id="useSan" min="0" max="95" style="width:42px">%　飢餓 ≤ <input type="number" id="useFood" min="0" max="95" style="width:42px">%　口渴 ≤ <input type="number" id="useWater" min="0" max="95" style="width:42px">%</div>
-      <label><input type="checkbox" id="autoCraft"> 🛠 全自動時自動合成划算的配方（例如破布→繩子／繃帶）</label>
-      <label><input type="checkbox" id="avoidDecimal"> 🚪 避開小數點層（Level 0.01 這類支線）</label>
-      <div class="hint" style="margin-left:18px">避開的層級（逗號分隔，名稱或層號）：<input type="text" id="badLevels" style="width:170px"></div>
-      <label><input type="checkbox" id="notifyOn"> 🔔 暫停或一局結束時發桌面通知</label>
-      <div style="margin-top:6px;display:flex;gap:6px;align-items:center">
-        <button id="showRuns">📜 掛機紀錄</button><span class="hint" id="runsTxt"></span>
-      </div>
-      <div id="runsBox" class="hidden"></div>
-      <div style="margin-top:6px;display:flex;gap:6px;align-items:center">
-        <button id="readInv">🎒 讀取背包</button><span class="hint" id="invTxt"></span>
-      </div>
-      <label>自動點選前倒數：<input type="number" id="playDelay" min="0" max="10" step="0.5" style="width:50px"> 秒</label>
-      <label>OCR 範圍上緣：<span id="topVal"></span>（看不到選項時調小）</label>
-      <input type="range" id="top" min="0.15" max="0.75" step="0.01" style="width:100%">
-      <label><input type="checkbox" id="raw"> 顯示 OCR 原文（除錯用）</label>
-      <div style="margin-top:6px;display:flex;gap:6px">
-        <button id="saveCfg">儲存</button><button id="clrLearn">清除學到的加值</button>
-      </div>
+      <details class="grp" open><summary>角色</summary><div class="gb">
+        <label>名稱（自動偵測）</label>
+        <input type="text" id="charName" placeholder="偵測中…">
+        <label>屬性加值（空白＝自動學）</label>
+        <div class="stats" id="stats"></div>
+        <div class="hint" id="learnedTxt"></div>
+        <div class="acts"><button id="readSheet" title="按 B 開背包讀，讀完關上">讀角色屬性</button><button id="clrLearn">清除學到的加值</button></div>
+        <label class="ck"><input type="checkbox" id="autoSheet"><span>缺屬性時同步<div class="hint">全自動：自己開背包讀。提示：顯示「同步」按鈕。</div></span></label>
+        <label>流派</label>
+        <select id="build"><option value="solo">單人求生（敏捷→感知→智力）</option><option value="support">多人輔助（魅力→感知→智力）</option><option value="combat">戰鬥（力量→敏捷→體質）</option></select>
+        <div class="hint">影響商店優先度、開局裝備、升級配點。</div>
+      </div></details>
+      <details class="grp"><summary>顯示</summary><div class="gb">
+        <label class="ck"><input type="checkbox" id="offOn"><span>只在按 🔍 或 Alt+Q 時分析</span></label>
+        <label class="ck"><input type="checkbox" id="compactOn"><span>精簡顯示（一行一項，點開看理由）</span></label>
+        <label class="ck"><input type="checkbox" id="overlayOn"><span>在遊戲畫面上標出結果與推薦</span></label>
+        <label class="ck"><input type="checkbox" id="notifyOn"><span>暫停或結束時發桌面通知</span></label>
+      </div></details>
+      <details class="grp"><summary>全自動</summary><div class="gb">
+        <label class="ck"><input type="checkbox" id="autoBuy"><span>商店自動購買</span></label>
+        <label class="ck"><input type="checkbox" id="autoCraft"><span>自動合成划算的配方</span></label>
+        <label class="ck"><input type="checkbox" id="autoLoop"><span>結束後自動開下一局</span></label>
+        <label class="ck"><input type="checkbox" id="dangerPause"><span>危險時暫停，切回提示</span></label>
+        <div class="hint sub">體力 ≤ <input type="number" id="dangerHp" min="0" max="90">%　理智 ≤ <input type="number" id="dangerSan" min="0" max="90">%　畫面 <input type="number" id="stuckSec" min="30" max="1800" step="30"> 秒沒變</div>
+        <label class="ck"><input type="checkbox" id="autoUse"><span>自動吃喝、用道具</span></label>
+        <div class="hint sub">體力 ≤ <input type="number" id="useHp" min="0" max="95">%　理智 ≤ <input type="number" id="useSan" min="0" max="95">%<br>飢餓 ≤ <input type="number" id="useFood" min="0" max="95">%　口渴 ≤ <input type="number" id="useWater" min="0" max="95">%</div>
+        <label>點選前倒數 <input type="number" id="playDelay" min="0" max="10" step="0.5"> 秒</label>
+      </div></details>
+      <details class="grp"><summary>文字辨識</summary><div class="gb">
+        <label>引擎</label>
+        <select id="ocrEngine"><option value="tesseract">Tesseract（預設）</option><option value="paddle">PaddleOCR（較準；有顯示卡時最快）</option><option value="paddle-cpu">PaddleOCR 只用 CPU（顯示卡版卡頓時）</option></select>
+        <label>辨識範圍上緣 <span id="topVal"></span></label>
+        <input type="range" id="top" min="0.15" max="0.75" step="0.01">
+        <div class="hint">讀不到選項時調小。</div>
+        <label class="ck"><input type="checkbox" id="raw"><span>顯示辨識原文（除錯）</span></label>
+      </div></details>
+      <details class="grp"><summary>自訂規則</summary><div class="gb">
+        <div class="hint">一行一條：關鍵字1,關鍵字2 | 分數 | 說明</div>
+        <textarea id="rules" placeholder="施工中 | -1 | 上次進去被困住&#10;販賣機,商店 | 1 | 可以補給"></textarea>
+        <div class="hint">不想去的房間請到「避開」頁籤設定。</div>
+      </div></details>
+      <details class="grp"><summary>紀錄</summary><div class="gb">
+        <div class="acts"><button id="showRuns">掛機紀錄</button><span class="hint" id="runsTxt"></span></div>
+        <div id="runsBox" class="hidden"></div>
+        <div class="acts"><button id="readInv">讀背包</button><span class="hint" id="invTxt"></span></div>
+      </div></details>
+      <div class="savebar"><button class="pri" id="saveCfg" style="flex:1">儲存設定</button></div>
     </div>
   </div>
+  <div class="foot" id="foot"><div class="status" id="status"></div></div>
 </div>`;
 
   const $ = id => shadow.getElementById(id);
@@ -245,11 +388,223 @@
     panel.style.right = S.pos.right + 'px';
     panel.style.top = S.pos.top + 'px';
     $('body').classList.toggle('hidden', S.collapsed);
+    $('tabs').classList.toggle('hidden', S.collapsed);
+    $('foot').classList.toggle('hidden', S.collapsed);
     $('min').textContent = S.collapsed ? '＋' : '—';
+    const tab = setOpen ? 'set' : S.tab;
+    for (const [v, t] of [['vMain', 'main'], ['vRoute', 'route'], ['vAvoid', 'avoid'], ['vLearn', 'learn'], ['set', 'set']]) $(v).classList.toggle('hidden', tab !== t);
+    shadow.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    $('cfg').classList.toggle('on', setOpen);
     $('mHint').classList.toggle('on', S.mode === 'hint');
     $('mAuto').classList.toggle('on', S.mode === 'auto');
-    $('cmp').classList.toggle('on', S.compact !== false);
     $('offOn').checked = S.mode === 'off';
+  }
+
+  // ---------- 頁籤 ----------
+  let setOpen = false;
+  function showTab(t) {
+    setOpen = t === 'set';
+    if (!setOpen) { S.tab = t; save(); }
+    applyLayout();
+    if (t === 'set') renderSettings();
+    renderTab();
+  }
+  function renderTab() {
+    if (setOpen || S.collapsed) return;
+    try {
+      if (S.tab === 'route') renderRoute();
+      else if (S.tab === 'avoid') renderAvoid();
+      else if (S.tab === 'learn') renderLearn();
+    } catch (e) { console.warn('[後室小幫手] 頁籤', e); }
+  }
+  const lvBadge = lv => (lv && lv.danger ? `<span class="badge ${/高/.test(lv.danger) ? 'bad' : /中/.test(lv.danger) ? 'mid' : 'good'}">${esc(lv.danger.replace('极', '極'))}</span>` : '');
+  // 一步路線的 HTML（頁籤和懸浮窗共用）
+  function stepHtml(st, i, brief) {
+    const R = Route(), d = R.describe(st.edge), lv = R.level(st.to);
+    const bits = d.bits.slice();
+    if (d.sign && !brief) bits.unshift('看到：' + cut(d.sign, 34));
+    if (R.isAvoided(lv, S.badLevels)) bits.unshift('🚫 在避開清單上');
+    let alts = '';
+    if (!brief && st.alts.length) alts = `<details class="fold"><summary>其他走法 ${st.alts.length} 種</summary>${st.alts.map(a => { const x = R.describe(a); return `<div class="bits">・${esc(x.how)}${x.bits.length ? '（' + esc(x.bits.join('；')) + '）' : ''}</div>`; }).join('')}</details>`;
+    return `<div class="step"><span class="no">${i + 1}</span><div><div class="to">→ ${esc(lv.label)}${lvBadge(lv)}</div><div class="how">${esc(d.how)}</div>` +
+      (bits.length ? `<div class="bits">${esc(bits.join('；'))}</div>` : '') + alts + '</div></div>';
+  }
+  const sameRoute = (a, b) => a && b && a.steps.length === b.steps.length && a.steps.every((x, i) => x.to === b.steps[i].to && x.edge.ev === b.steps[i].edge.ev && x.edge.oi === b.steps[i].edge.oi);
+  function routesNow() {
+    const R = Route(), from = fromLevel(), to = S.routeTarget;
+    if (!R || !from || !to || !R.level(from) || !R.level(to)) return null;
+    return { from, to, fast: R.route(from, to, Object.assign({ mode: 'fast' }, routeOpts())), safe: R.route(from, to, Object.assign({ mode: 'safe' }, routeOpts())) };
+  }
+  function routeCards(brief) {
+    const R = Route(), x = routesNow();
+    if (!x) return '';
+    if (x.from === x.to) return '<div class="goalbox">🎯 已經到了。</div>';
+    if (!x.fast && !x.safe) return '<div class="warnbox">攻略裡找不到從這一層過去的路。</div>';
+    const card = (ic, name, r, note) => `<div class="card"><h5>${ic} ${name}<span class="sub">換 ${r.hops} 層${note || ''}</span></h5>${r.steps.slice(0, brief ? 3 : 99).map((st, i) => stepHtml(st, i, brief)).join('')}${brief && r.steps.length > 3 ? `<div class="bits">…還有 ${r.steps.length - 3} 步，看「路線」頁籤</div>` : ''}</div>`;
+    if (sameRoute(x.fast, x.safe)) return card('⚡', '最快也最穩', x.fast);
+    let h = '';
+    if (x.safe) h += card('🛡', '最穩', x.safe, '，少靠運氣、避開危險層');
+    if (x.fast) h += brief && x.safe ? `<div class="bits">⚡ 最快（換 ${x.fast.hops} 次）：${esc(x.fast.steps.map(st => R.level(st.to).label.replace(/^Level\s*/, 'L')).join(' → '))}</div>` : card('⚡', '最快', x.fast);
+    return h;
+  }
+  function setTarget(id, quest) {
+    S.routeTarget = id || ''; S.routeQuest = quest || ''; floatShut = false; save();
+    if (lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
+    renderTab(); updateFloat();
+  }
+  // 路線頁：輸入框只建一次（重畫時不會掉游標），其他部分重畫
+  function renderRoute() {
+    const v = $('vRoute'), R = Route();
+    if (!R) { v.innerHTML = `<div class="hint">${guideErr ? '攻略資料庫載入失敗：' + esc(guideErr) : '攻略資料庫載入中…'}</div>`; return; }
+    if (!$('rtTo')) {
+      v.innerHTML = `<div class="card"><h5>想去哪裡</h5>
+        <input class="inp" id="rtTo" placeholder="層號或名稱：37、0.5、停車">
+        <div class="chips" id="rtSug"></div><div id="rtGoal"></div>
+        <details class="fold" data-k="quests"><summary>從委託挑</summary><div class="chips" id="rtQuests"></div></details></div>
+        <div class="card"><h5>從哪裡出發<span class="sub" id="rtAuto"></span></h5>
+        <input class="inp" id="rtFrom" placeholder="空白＝目前的樓層"><div class="chips" id="rtFromSug"></div></div>
+        <div id="rtOut"></div>
+        <label class="hint" style="display:flex;gap:6px;margin:2px 0 6px"><input type="checkbox" id="rtFloat"><span>開背包時，在遊戲畫面上顯示路線</span></label>
+        <div class="hint">用攻略資料算（2026-11-09）。轉層／出口要出口進度滿才出現，其他事件要剛好遇到。通往目標的選項會標 🎯。</div>`;
+      const sug = (inp, box, pick) => {
+        const draw = () => { box.innerHTML = R.findLevels(inp.value, 6).map(l => `<span class="chip" data-id="${esc(l.id)}">${esc(l.label)}${lvBadge(l)}</span>`).join(''); };
+        inp.oninput = draw;
+        inp.onkeydown = e => { if (e.key === 'Enter') { const l = R.findLevels(inp.value, 1)[0]; if (l) { pick(l.id); inp.value = ''; box.innerHTML = ''; } } };
+        box.onclick = e => { const c = e.target.closest('.chip'); if (c) { pick(c.dataset.id); inp.value = ''; box.innerHTML = ''; } };
+      };
+      sug($('rtTo'), $('rtSug'), id => setTarget(id));
+      sug($('rtFrom'), $('rtFromSug'), id => { S.routeFrom = id; save(); setTarget(S.routeTarget, S.routeQuest); });
+      $('rtFloat').onchange = () => { S.routeFloat = $('rtFloat').checked; save(); updateFloat(); };
+      $('rtGoal').onclick = e => { if (e.target.closest('[data-clear]')) setTarget(''); };
+      $('rtAuto').parentNode.parentNode.addEventListener('click', e => { if (e.target.closest('[data-auto]')) { S.routeFrom = ''; save(); setTarget(S.routeTarget, S.routeQuest); } });
+      $('rtQuests').onclick = e => { const c = e.target.closest('.chip'); if (c) setTarget(c.dataset.id, c.dataset.q); };
+    }
+    $('rtFloat').checked = S.routeFloat !== false;
+    const cur = R.level(curLevelId), man = R.level(S.routeFrom);
+    $('rtAuto').innerHTML = man ? `${esc(man.label)} <span class="chip" data-auto="1">改回自動</span>` : cur ? `目前：${esc(cur.label)}` : '還沒讀到樓層';
+    const tg = R.level(S.routeTarget);
+    $('rtGoal').innerHTML = tg ? `<div class="chips"><span class="chip gold" data-clear="1" title="點一下取消目標">🎯 ${esc(tg.label)}${lvBadge(tg)}${S.routeQuest ? `　<span class="dim">委託「${esc(S.routeQuest)}」</span>` : ''} <span class="x">✕</span></span></div>` : '<div class="hint" style="margin-top:5px">輸入後按 Enter，或點建議。</div>';
+    const qs = (globalThis.HulinRef && globalThis.HulinRef.quests) || [];
+    if (!$('rtQuests').firstChild && qs.length) {
+      $('rtQuests').innerHTML = qs.map(q => (q.lv || []).map(l => { const id = R.idOf(String(l).replace(/^Level/i, 'Level ')); return id ? `<span class="chip" data-id="${esc(id)}" data-q="${esc(q.t)}" title="${esc((q.goal || []).join('；'))}">${'★'.repeat(Math.min(5, Number(q.stars) || 0))} ${esc(q.t)} → ${esc(R.level(id).label)}</span>` : ''; }).join('')).join('') || '<span class="hint">委託資料沒有寫樓層</span>';
+    }
+    let h = '';
+    if (tg && !fromLevel()) h = '<div class="warnbox">還不知道你在哪一層。進遊戲分析一次，或手動填出發的樓層。</div>';
+    else if (tg) h = routeCards(false);
+    if (tg) {
+      const ins = R.entrances(S.routeTarget, routeOpts()).slice(0, 10);
+      h += `<div class="card"><h5>直達「${esc(tg.name)}」的入口<span class="sub">${ins.length} 層</span></h5>` +
+        (ins.length ? ins.map(x => { const d = R.describe(x.best); return `<details class="fold"><summary>${esc(x.level.label)}${lvBadge(x.level)}　<span class="dim">${x.count} 種走法</span></summary><div class="bits">${esc(d.how)}${d.bits.length ? '（' + esc(d.bits.join('；')) + '）' : ''}</div></details>`; }).join('') : '<div class="hint">攻略裡沒有直達的入口。</div>') + '</div>';
+    }
+    $('rtOut').innerHTML = h;
+  }
+
+  // 避開頁
+  function renderAvoid() {
+    const v = $('vAvoid'), R = Route();
+    if (!$('avIn')) {
+      v.innerHTML = `<div class="card"><h5>不想去的房間、不想碰的字</h5>
+        <div class="inrow"><input class="inp" id="avIn" placeholder="37、管道夢境、鏡子"><button class="pri" id="avAdd">加入</button></div>
+        <div class="chips" id="avSug"></div><div class="chips" id="avList"></div>
+        <label class="hint" style="display:flex;gap:6px;margin-top:8px"><input type="checkbox" id="avDec"><span>也避開小數點層（0.01 這類支線）</span></label></div>
+        <div id="avNow"></div>
+        <div class="hint">層號、樓層名稱比對「會去哪一層」；其他字比對選項、事件名稱和攻略結果。<br>命中會標 🚫 並扣分，全自動盡量不選，路線也會繞開。</div>`;
+      const add = t => { t = String(t || '').trim(); if (!t) return; S.badLevels = (S.badLevels || []).filter(x => x !== t).concat(t); avoidChanged(); $('avIn').value = ''; $('avSug').innerHTML = ''; };
+      $('avAdd').onclick = () => add($('avIn').value);
+      $('avIn').onkeydown = e => { if (e.key === 'Enter') add($('avIn').value); };
+      $('avIn').oninput = () => { const R2 = Route(); $('avSug').innerHTML = R2 ? R2.findLevels($('avIn').value, 5).map(l => `<span class="chip" data-v="${esc(l.name)}">＋ ${esc(l.label)}</span>`).join('') : ''; };
+      $('avSug').onclick = e => { const c = e.target.closest('.chip'); if (c) add(c.dataset.v); };
+      $('avList').onclick = e => { const c = e.target.closest('.chip'); if (c) { S.badLevels = (S.badLevels || []).filter(x => x !== c.dataset.v); avoidChanged(); } };
+      $('avDec').onchange = () => { S.avoidDecimal = $('avDec').checked; avoidChanged(); };
+    }
+    $('avDec').checked = S.avoidDecimal !== false;
+    const list = S.badLevels || [];
+    $('avList').innerHTML = list.length ? list.map(x => `<span class="chip red" data-v="${esc(x)}" title="點一下移除">${esc(x)} <span class="x">✕</span></span>`).join('') : '<span class="hint">還沒有項目。</span>';
+    const w = (lastRes && lastRes.avoidWarn) || [];
+    $('avNow').innerHTML = w.length ? `<div class="warnbox">這個畫面命中 ${w.length} 個：${w.map(x => `<div>・${esc(cut(x.title, 20))}：${esc(x.why)}</div>`).join('')}</div>` : '';
+  }
+  function avoidChanged() {
+    save(); nextCache.k = '';
+    if (lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
+    renderTab(); updateFloat();
+  }
+
+  // 習慣頁
+  const CAUSE_UI = { hp: ['體力歸零', '#d0604c'], san: ['理智歸零', '#6f9fdb'], water: ['口渴', '#4fb8c9'], food: ['飢餓', '#d1a84a'], other: ['其他', '#8a8170'] };
+  function renderLearn() {
+    const v = $('vLearn'), L = Learn();
+    if (!L || !LM) { v.innerHTML = '<div class="hint">習慣學習還沒準備好。</div>'; return; }
+    const H = globalThis.HulinShop, on = S.learnOn !== false;
+    const pats = L.patterns(LM), pn = id => (pats.find(p => p.id === id) || { name: id }).name;
+    let h = `<div class="card"><h5>從你的紀錄學<span class="sub">${LM.total} 局</span></h5>
+      <label style="display:flex;gap:6px"><input type="checkbox" id="lnOn" ${on ? 'checked' : ''}><span>用學到的結果調整推薦</span></label>
+      <div class="hint">每一局結束時回頭看：做過下面哪些事、最後有沒有出事。有就把那一項調高，沒事就慢慢調回來。只存在這台電腦。</div></div>`;
+    // 上一局
+    if (LM.last) {
+      const la = LM.last;
+      h += `<div class="card"><h5>上一局<span class="sub">${la.guess ? '猜的，可以改' : '已確認'}</span></h5><div class="chips" id="lnFix" style="margin-top:0">` +
+        Object.keys(CAUSE_UI).map(k => `<span class="chip${la.cause === k ? ' on' : ''}" data-c="${k}">${esc(CAUSE_UI[k][0])}</span>`).join('') + `<span class="chip${!la.cause ? ' on' : ''}" data-c="">沒倒下</span></div>`;
+      if (la.top && la.top.length) h += '<div class="hint" style="margin-top:7px">回頭看，責任最大的幾步：</div>' + la.top.map(x => `<div class="kv"><span>第 ${x.i} 步「${esc(cut(x.title, 12))}」${x.hurt ? ' <span class="bad">受傷</span>' : ''}</span><span class="dim">${esc(x.ids.map(pn).join('、'))}</span></div>`).join('');
+      else h += `<div class="hint" style="margin-top:7px">${la.steps && la.steps.length ? '這一局沒有做清單上的事。' : '這一局沒有選擇紀錄（要在提示或全自動模式下玩）。'}</div>`;
+      h += '</div>';
+    }
+    // 失敗模式
+    const act = pats.filter(p => p.seen > 0), idle = pats.filter(p => !p.seen);
+    h += `<div class="card"><h5>你常這樣出事<span class="sub">${act.length}/${pats.length} 種發生過</span></h5>`;
+    if (!act.length) h += '<div class="hint">還沒有紀錄。玩完一局就會開始。</div>';
+    for (const p of act) h += `<div class="pt" title="${esc(p.src)}"><div class="ph"><b>${esc(p.name)}</b><span>${p.seen} 局做過，${p.bad} 局出事</span></div><div class="pm"><i style="width:${Math.round(p.w * 100)}%"></i></div><div class="bits">${p.w >= 0.05 ? '→ ' + esc(p.fix) : '影響還很小'}</div></div>`;
+    if (idle.length) h += `<details class="fold" data-k="idle"><summary>還沒發生的 ${idle.length} 種</summary>${idle.map(p => `<div class="bits" title="${esc(p.src)}">・${esc(p.name)}　→ ${esc(p.fix)}</div>`).join('')}</details>`;
+    const fa = L.fleeAt(LM), ub = L.useBoost(LM);
+    if (on && (fa > 0.36 || ub > 0)) h += `<div class="hint" style="margin-top:7px">${fa > 0.36 ? `戰鬥中體力 ≤ ${Math.round(fa * 100)}% 就逃（原本 35%）。` : ''}${ub > 0 ? `全自動用道具的門檻 +${ub}%。` : ''}</div>`;
+    h += '</div>';
+    // 每一局怎麼結束
+    const parts = Object.keys(CAUSE_UI).map(k => [k, LM.deaths[k] || 0]).concat([['alive', LM.alive || 0]]);
+    const tot = parts.reduce((a, x) => a + x[1], 0);
+    if (tot >= 0.5) {
+      h += '<div class="card"><h5>每一局怎麼結束</h5><div class="bar2">' + parts.map(([k, n]) => `<i style="width:${n / tot * 100}%;background:${k === 'alive' ? '#4f8a36' : CAUSE_UI[k][1]}"></i>`).join('') + '</div>';
+      for (const [k, n] of parts) if (n >= 0.05) h += `<div class="kv"><span><span class="sw" style="background:${k === 'alive' ? '#4f8a36' : CAUSE_UI[k][1]}"></span>${k === 'alive' ? '沒倒下' : CAUSE_UI[k][0]}</span><span>${Math.round(n / tot * 100)}%</span></div>`;
+      h += '</div>';
+    }
+    // 商店
+    if (H && H.ready) {
+      const ids = [...new Set(['almond_water', 'bottled_water', 'canned_food', 'bandage', 'first_aid', 'sedative', 'antibiotics', 'duct_tape'].concat(Object.keys(LM.items)))];
+      const rows = ids.map(id => ({ id, m: L.itemMult(on ? LM : null, id, H.item(id), {}) })).filter(x => H.item(x.id) && x.m.k !== 1).sort((a, b) => b.m.k - a.m.k);
+      if (rows.length) h += '<div class="card"><h5>商店優先度的變化</h5>' + rows.map(x => `<div class="kv"><span>${itemIcon(x.id)} ${esc(itemName(x.id))}</span><span class="${x.m.k > 1 ? 'good' : 'bad'}">×${x.m.k.toFixed(2)}</span></div><div class="bits">${esc(String(x.m.why || '').replace(/^📈 /, '').replace(/（×[\d.]+）$/, ''))}</div>`).join('') + '</div>';
+    }
+    const its = Object.entries(LM.items).filter(([, x]) => x.buy + x.use + x.left >= 0.3).sort((a, b) => b[1].buy - a[1].buy).slice(0, 10);
+    if (its.length) h += '<div class="card"><h5>買了、用了<span class="sub">近期加權</span></h5>' + its.map(([id, x]) => `<div class="kv"><span>${itemIcon(id)} ${esc(itemName(id))}</span><span class="dim">買 ${x.buy.toFixed(1)}　用 ${x.use.toFixed(1)}　剩 ${x.left.toFixed(1)}</span></div>`).join('') + '</div>';
+    const pk = LM.picks, pt = pk.follow + pk.differ;
+    if (pt) {
+      const ks = Object.entries(pk.kinds).filter(([, o]) => o.seen >= 3).sort((a, b) => b[1].seen - a[1].seen).slice(0, 8);
+      h += `<div class="card"><h5>你自己點的<span class="sub">${pt} 次，${Math.round(pk.follow / pt * 100)}% 跟推薦一樣</span></h5>` +
+        ks.map(([k, o]) => { const a = L.kindAdjust(LM, k); return `<div class="kv"><span>${esc(k.replace('檢定:', '') + (k.startsWith('檢定:') ? '檢定' : ''))}</span><span class="dim">${o.pick}/${o.seen}${a ? `　<span class="${a.adj > 0 ? 'good' : 'bad'}">${a.adj > 0 ? '+' : ''}${a.adj}</span>` : ''}</span></div>`; }).join('') +
+        '<div class="hint">同一類看過 8 次才影響，最多 ±0.3 分。</div></div>';
+    }
+    h += '<div class="acts"><button id="lnReset">重設學習紀錄</button></div>';
+    const open = new Set([...v.querySelectorAll('details[open]')].map(d => d.dataset.k));
+    v.innerHTML = h;
+    v.querySelectorAll('details').forEach(d => { if (open.has(d.dataset.k)) d.open = true; });
+    $('lnOn').onchange = () => { S.learnOn = $('lnOn').checked; avoidChanged(); };
+    $('lnReset').onclick = () => { if (!confirm('清除所有習慣學習紀錄？不能復原。')) return; LM = L.create(); saveLearn(); avoidChanged(); };
+    const fx = $('lnFix');
+    if (fx) fx.onclick = e => { const c = e.target.closest('.chip'); if (!c) return; L.fixLast(LM, c.dataset.c || null); saveLearn(); avoidChanged(); };
+  }
+
+  // ---------- 開背包時的懸浮窗：往目標怎麼走 ----------
+  function updateFloat() {
+    const el = $('rf');
+    const show = invOpen && !floatShut && S.visible && S.routeFloat !== false && !!S.routeTarget && !!Route();
+    if (!show) { el.classList.add('hidden'); return; }
+    const R = Route(), tg = R.level(S.routeTarget), fr = R.level(fromLevel());
+    let h = `<div>🎯 <b>${esc(tg ? tg.label : '')}</b>${S.routeQuest ? `　<span class="dim">委託「${esc(S.routeQuest)}」</span>` : ''}</div>`;
+    h += fr ? `<div class="dim">📍 現在：${esc(fr.label)}</div>` + routeCards(true) : '<div class="warnbox">還不知道你在哪一層，關掉背包分析一次。</div>';
+    $('rfb').innerHTML = h;
+    const C = layout().canvas, pos = S.floatPos;
+    const x = pos ? pos.x : C.x + C.w * 0.665, y = pos ? pos.y : C.y + C.h * 0.6;
+    el.style.left = Math.round(Math.max(0, Math.min(innerWidth - 310, x))) + 'px';
+    el.style.top = Math.round(Math.max(0, Math.min(innerHeight - 120, y))) + 'px';
+    el.style.maxHeight = Math.max(120, Math.round(innerHeight - Math.max(0, Math.min(innerHeight - 120, y)) - 8)) + 'px';
+    el.classList.remove('hidden');
   }
 
   function showPlay(msg) {
@@ -293,7 +648,9 @@
   function render() {
     const out = $('out');
     const r = lastRes;
-    if (!r) { out.innerHTML = '<div class="dim">按「分析」或 Alt+Q 開始。第一次使用請先按一下工具列上的擴充功能圖示（授權截圖）。</div>'; return; }
+    $('avoidDot').classList.toggle('hidden', !(r && r.avoidWarn && r.avoidWarn.length));
+    if (S.tab !== 'main') renderTab();
+    if (!r) { out.innerHTML = '<div class="hint">按 Alt+Q 或工具列的小幫手圖示開始。第一次要按圖示授權截圖。</div>'; return; }
     if (S.compact !== false) {
       // 重畫時保留使用者點開的項目；精簡版畫壞了就退回詳細版
       let ch = null;
@@ -308,6 +665,7 @@
     }
     let h = '';
     if (r.summary) h += `<div class="sum">💡 ${esc(r.summary)}</div>`;
+    h += prefBanners(r);
     h += statsHtml();
 
     const gl = r.guide && r.guide.level;
@@ -377,6 +735,22 @@
     renderOverlay();
   }
 
+  // 避開清單命中的警示、目標房間的提示（分析頁最上面）
+  function prefBanners(r) {
+    let h = '';
+    const w = r.avoidWarn || [];
+    if (w.length) h += `<div class="warnbox">🚫 ${w.map(x => `「${esc(cut(x.title, 14))}」${esc(cut(x.why.replace(/「|」/g, ''), 18))}`).join('、')}</div>`;
+    const R = Route(), tg = R && S.routeTarget ? R.level(S.routeTarget) : null;
+    if (tg && r.kind !== 'unknown') {
+      const hit = (r.routeHit || []).map(i => r.options[i]).filter(Boolean);
+      const nx = routeNextNow();
+      if (fromLevel() === S.routeTarget) h += `<div class="goalbox">🎯 已經到「${esc(tg.label)}」。</div>`;
+      else if (hit.length) h += `<div class="goalbox">🎯 往「${esc(tg.label)}」：選「${esc(cut(hit[0].title, 16))}」</div>`;
+      else if (nx && nx.hops != null) h += `<div class="goalbox">🎯 「${esc(tg.label)}」還要換 ${nx.hops} 層，這個畫面沒有往那邊的選項。</div>`;
+    }
+    return h;
+  }
+
   // ---------- 精簡模式 ----------
   const STAT_IC = { 力量: '💪', 敏捷: '🏃', 體質: '🫀', 感知: '👁️', 智力: '📚', 魅力: '💬', 命中: '🎯' };
   const SLOT_IC = { 1: '🔧', 2: '🎯', 3: '🗡️', 4: '🪖', 5: '🧥', 6: '👟', 7: '💍', 8: '🎒', 9: '🧤', 10: '🧣', 11: '👝' };
@@ -405,25 +779,25 @@
     const L = S.learned || {};
     const statTip = STATS.map(st => { const v = st in L ? L[st] : (S.stats[st] !== '' && S.stats[st] != null ? Number(S.stats[st]) : null); return v == null ? null : `${st} ${v >= 0 ? '+' : ''}${v}`; }).filter(Boolean).join('、') || '還沒有加值資料';
     h += '<div class="hud">';
-    if (floor) h += `<span class="fl">📍 ${esc(floor)}${gl && gl.danger ? `<span class="badge ${/高/.test(gl.danger) ? 'bad' : /中/.test(gl.danger) ? 'mid' : 'good'}">${esc(gl.danger)}</span>` : ''}</span>`;
+    const who = `<span class="who" title="${esc(statTip)}">${esc(S.charName || '')}</span>`;
+    h += `<span class="fl"><span class="line1">${esc(floor || '還沒讀到樓層')}${gl && gl.danger ? `<span class="badge ${/高/.test(gl.danger) ? 'bad' : /中/.test(gl.danger) ? 'mid' : 'good'}" title="危險度">${esc(gl.danger.replace('极', '極'))}</span>` : ''}</span>${r.exit ? `<span class="who" title="出口進度">出口 ${r.exit.cur}/${r.exit.max}</span>` : ''}${who}</span>`;
     if (vitals) h += vitalHtml('❤', vitals.hp, 'HP') + vitalHtml('🧠', vitals.san, '理智') +
       (vitals.food != null ? vitalHtml('🍞', vitals.food, '飢餓（飽足度，約略）') : '') + (vitals.water != null ? vitalHtml('💧', vitals.water, '口渴（約略）') : '');
-    if (r.exit) h += `<span class="vb" title="出口進度">🚪<span class="mb"><i class="p-mid" style="width:${Math.min(100, r.exit.cur / r.exit.max * 100)}%"></i></span>${r.exit.cur}/${r.exit.max}</span>`;
-    h += `<span class="vb dim" title="${esc(statTip)}">👤 ${esc(S.charName || '?')}</span>`;
     h += '</div>';
     const H = globalThis.HulinShop, B = H && H.BUILDS && H.BUILDS[S.build || 'solo'];
     if (levelUpPending && B) h += `<div class="sum">⬆ 升級：加「${esc(H.nextStatPoint(S.sheet, S.build))}」</div>`;
-    if (r.summary) h += `<div class="sum line1" title="${esc(r.summary)}">💡 ${esc(r.summary)}</div>`;
+    if (r.summary) h += `<div class="sum line1" title="${esc(r.summary)}">${esc(r.summary)}</div>`;
+    h += prefBanners(r);
     const tips = (r.level ? r.level.tips.slice() : []);
     if (gl && gl.tips) tips.push('📖 ' + gl.tips);
     if (gl && gl.route) tips.push('📖 出口路線：' + gl.route);
-    if (tips.length) h += `<details class="fold" data-k="tips"><summary>📍 樓層提示 ${tips.length} 條</summary><ul>${tips.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
+    if (tips.length) h += `<details class="fold" data-k="tips"><summary>樓層提示 ${tips.length} 條</summary><ul>${tips.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
     if (r.guide && r.guide.event) h += `<div class="n gd line1">📖 ${esc(r.guide.event.kind)}「${esc(r.guide.event.title.replace(/\{[a-z]+\}/g, '…'))}」</div>`;
     if (r.guide && r.guide.hints.length) for (const x of r.guide.hints) h += `<div class="n line1 ${/戰鬥/.test(x.kind) ? 'bad' : /休息|商店/.test(x.kind) ? 'good' : 'mid'}" title="${esc(x.line)}">🔮 ${esc(x.text)}</div>`;
 
     if (r.combat) {
       const c = r.combat;
-      h += `<div class="sec"><h4>⚔️ ${esc(c.enemy || '戰鬥')}</h4>`;
+      h += `<div class="sec"><h4>戰鬥${c.enemy ? '：' + esc(c.enemy) : ''}</h4>`;
       for (const w of c.warn) h += `<div class="n bad">⚠️ ${esc(w)}</div>`;
       if (c.steps) h += c.steps.map(t => `<div class="n line1" title="${esc(t)}">${esc(t)}</div>`).join('');
       if (c.tips.length) h += `<details class="fold" data-k="ctips"><summary>對策 ${c.tips.length} 條</summary><ul>${c.tips.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
@@ -432,8 +806,8 @@
 
     if (r.shop) {
       const sh = r.shop, planIds = sh.plan.map(p => p.name);
-      h += `<div class="sec"><h4>🛒 ${esc(sh.title || '商店')}　<span class="dim">🪙 ${sh.coins != null ? sh.coins : '?'}${sh.cap ? `　🎒 ${sh.used}/${sh.cap}` : ''}</span></h4>`;
-      if (!sh.invKnown) h += '<div class="n dim">🎒 還沒讀到背包</div>';
+      h += `<div class="sec"><h4>${esc(sh.title || '商店')}<span style="margin-left:auto">🪙 ${sh.coins != null ? sh.coins : '?'}${sh.cap ? `　🎒 ${sh.used}/${sh.cap}` : ''}</span></h4>`;
+      if (!sh.invKnown) h += '<div class="n dim">還沒讀過背包，裝備類先給中間分數</div>';
       if (sh.note) h += `<div class="n bad">${esc(sh.note)}</div>`;
       for (const x of sh.ranked) {
         const k = planIds.indexOf(x.name);
@@ -441,12 +815,12 @@
           `<span class="tt">${k >= 0 ? `⭐${k + 1} ` : ''}${esc(x.item || x.name)}</span><span class="sp">${x.price != null ? x.price + '🪙' : ''}${x.canBuy === false ? '✖' : ''}</span>` +
           `${pill(x.score / 8, x.score)}</summary><div class="why dim">${esc((x.why || []).join('；') || '—')}</div></details>`;
       }
-      h += `<div class="n">${sh.plan.length ? '🛍 ' + esc(sh.plan.map(p => p.item).join(' → ')) : '🛍 沒有值得買的'}</div>`;
+      h += `<div class="n">${sh.plan.length ? '建議買：' + esc(sh.plan.map(p => p.item).join(' → ')) : '沒有值得買的'}</div>`;
       if (boughtLog.length) h += `<div class="n good">✔ 已買：${esc(boughtLog.join('、'))}</div>`;
       h += '</div>';
     }
     if (lastGear && !r.shop && !r.level) {
-      h += `<div class="sec"><h4>🎒 開局裝備 <span class="dim">${lastGear.left}/${lastGear.total} 點</span></h4>`;
+      h += `<div class="sec"><h4>開局裝備<span style="margin-left:auto">剩 ${lastGear.left}/${lastGear.total} 點</span></h4>`;
       const pk = lastGear.picks.map(p => p.item);
       for (const x of lastGear.items.slice(0, 12)) {
         const k = pk.indexOf(x.item);
@@ -456,7 +830,7 @@
     }
 
     if (r.options.length && !r.shop) {
-      const title = r.kind === 'vote' ? '🗳️ 誰來做檢定' : r.kind === 'combat' ? '🎯 行動' : '🎯 選項';
+      const title = r.kind === 'vote' ? '誰來做檢定' : r.kind === 'combat' ? '行動' : '選項';
       h += `<div class="sec"><h4>${title}</h4>`;
       r.options.forEach((o, i) => {
         const c = o.check, g = o.guide;
@@ -467,8 +841,10 @@
           if (g.ev != null) mk += `<span class="mk ${g.ev > 0.3 ? 'good' : g.ev < -0.3 ? 'bad' : 'mid'}" title="攻略預期分數">📖${g.ev > 0 ? '+' : ''}${g.ev.toFixed(1)}</span>`;
           else if (g.success || g.failure) mk += '<span class="mk gd">📖</span>';
         }
-        const hit = (o.hits || []).slice().sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
-        if (hit) mk += `<span class="mk" title="${esc(hit.note)}">${hit.score > 0 ? '✅' : '⚠️'}</span>`;
+        if (o.avoid) mk += `<span class="mk bad" title="避開清單：${esc(o.avoid.join('、'))}">🚫</span>`;
+        if (o.route) mk += '<span class="mk" title="往目標房間的路上">🎯</span>';
+        const hit = (o.hits || []).filter(x => !x.avoid && !x.route).sort((a, b) => Math.abs(b.score) - Math.abs(a.score))[0];
+        if (hit) mk += `<span class="mk" title="${esc(hit.note)}">${hit.learn ? '📈' : hit.score > 0 ? '✅' : '⚠️'}</span>`;
         let right = '';
         if (c && c.special) right = '<span class="pill p-mid"><i style="width:100%"></i><b>★特殊</b></span>';
         else if (c) right = `<span class="ic" title="${esc(c.stat || '檢定')}">${STAT_IC[c.stat] || '🎲'}</span>${pill(c.p, pct(c.p))}`;
@@ -483,20 +859,20 @@
           if (g.extra) det += `<div class="n dim">${esc(g.extra)}</div>`;
         }
         for (const ht of o.hits) det += `<div class="n ${ht.score > 0 ? 'good' : ht.score < 0 ? 'bad' : 'mid'}">${ht.score > 0 ? '✅' : '⚠️'} ${esc(ht.note)}</div>`;
-        h += `<details class="row${i === r.best ? ' best' : ''}" data-k="o:${kAttr(o.title)}"><summary>${i === r.best ? '<span class="ic">⭐</span>' : '<span class="ic dim">·</span>'}` +
+        h += `<details class="row${i === r.best ? ' best' : ''}${o.avoid ? ' avoid' : ''}" data-k="o:${kAttr(o.title)}"><summary>${i === r.best ? '<span class="ic">⭐</span>' : '<span class="ic dim">·</span>'}` +
           `<span class="tt" title="${esc(o.title)}">${esc(o.title)}</span>${mk}${right}</summary><div class="why">${det || '<span class="dim">沒有更多資料</span>'}</div></details>`;
       });
       h += '</div>';
     } else if (r.kind === 'unknown') {
-      h += '<div class="n dim">👀 看不到選項（過場、選單？）</div>';
+      h += '<div class="hint">這個畫面沒有選項（過場或選單）。</div>';
     }
-    if (r.notes.length) h += `<details class="fold" data-k="notes"><summary>📜 劇情提醒 ${r.notes.length} 條</summary><ul>${r.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></details>`;
+    if (r.notes.length) h += `<details class="fold" data-k="notes"><summary>劇情提醒 ${r.notes.length} 條</summary><ul>${r.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></details>`;
     if (S.showRaw && lastRaw) {
       const j = a => Array.isArray(a) ? a.map(l => l.text).join('\n') : String(a || '');
-      h += `<details class="fold" data-k="raw"><summary>🔍 OCR 原文</summary><pre>${esc(j(lastRaw.header))}\n----\n${esc(j(lastRaw.main))}</pre></details>`;
+      h += `<details class="fold" data-k="raw"><summary>辨識原文</summary><pre>${esc(j(lastRaw.header))}\n----\n${esc(j(lastRaw.main))}</pre></details>`;
     }
-    if (!(globalThis.HulinGuide && globalThis.HulinGuide.ready)) h += `<div class="hint">${guideErr ? `<span class="bad">攻略資料庫載入失敗：${esc(guideErr)}</span>` : '攻略資料庫載入中…'}</div>`;
-    h += '<details class="fold hint" data-k="help"><summary>ℹ️ 圖示說明</summary>⭐ 推薦　色條＝成功率（綠穩、黃賭、紅別選）　💪🏃🫀👁️📚💬＝力量／敏捷／體質／感知／智力／魅力檢定　📖＝攻略資料（＋／－是預期好壞）　✅⚠️＝實戰知識庫　🚪 出口進度。點任一行展開理由；按標題列的 ≡ 切回詳細模式。</details>';
+    if (!(globalThis.HulinGuide && globalThis.HulinGuide.ready)) h += `<div class="hint">${guideErr ? `<span class="bad">攻略資料載入失敗：${esc(guideErr)}</span>` : '攻略資料載入中…'}</div>`;
+    h += '<details class="fold hint" data-k="help"><summary>圖示說明</summary>⭐ 推薦　色條＝成功率　📖 攻略（＋／－＝預期好壞）　✅⚠️ 知識庫　🚫 避開清單　🎯 往目標　📈 習慣學習<br>💪力量 🏃敏捷 🫀體質 👁️感知 📚智力 💬魅力。點任一列看理由。</details>';
     return h;
   }
 
@@ -508,6 +884,8 @@
   function optTag(o, best, r) {
     const parts = [];
     const c = o.check;
+    if (o.avoid) parts.push(`<span class="bad">🚫 避開：${esc(cut(o.avoid.join('、').replace(/「|」/g, ''), 14))}</span>`);
+    if (o.route) parts.push(`<span class="gd">🎯 ${o.route === 'target' ? '到目標' : '往目標'}</span>`);
     if (c && c.special) parts.push('<span class="mid">★特殊選項</span>');
     else if (c) parts.push(`<span class="${pcls(c.p)}">${pct(c.p)}</span>`);
     const g = o.guide;
@@ -518,7 +896,7 @@
       if (!g.success && !g.failure && g.extra) parts.push(`<span class="gd">📖 ${esc(cut(g.extra, 22))}</span>`);
       if (g.ev != null && !parts.length) parts.push(`預期 <span class="${g.ev > 0.3 ? 'good' : g.ev < -0.3 ? 'bad' : 'mid'}">${g.ev > 0 ? '+' : ''}${g.ev.toFixed(1)}</span>`);
     }
-    const hit = (o.hits || [])[0];
+    const hit = (o.hits || []).filter(x => !x.avoid && !x.route)[0];
     if (hit && parts.length < 3) parts.push(`<span class="${hit.score > 0 ? 'good' : hit.score < 0 ? 'bad' : 'mid'}">${hit.score > 0 ? '✅' : '⚠️'} ${esc(cut(hit.note, 16))}</span>`);
     if (!parts.length && !(best && r.options.length > 1)) return '';
     return (best ? '⭐ ' + (parts.length ? '' : '推薦') : '') + parts.join('　');
@@ -557,7 +935,7 @@
         let left = textEnd(o);
         left = left != null ? left + 18 : rowRight - 320;
         if (rowRight - left < 110) left = rowRight - 260;
-        h += `<div class="tag${i === r.best ? ' best' : ''}" style="left:${Math.round(left)}px;top:${o.y}px;max-width:${Math.round(rowRight - left)}px">${t}</div>`;
+        h += `<div class="tag${i === r.best ? ' best' : ''}${o.avoid ? ' avoid' : o.route ? ' goal' : ''}" style="left:${Math.round(left)}px;top:${o.y}px;max-width:${Math.round(rowRight - left)}px">${t}</div>`;
       });
     }
     ov.innerHTML = h;
@@ -565,12 +943,14 @@
   // 截圖裡的標籤塗掉：每個標籤的範圍（含陰影）填上它左邊一點的底色
   async function maskOverlay(bmp) {
     const ov = $('ov');
-    if (!ov.firstChild) return bmp;
+    const els = [...ov.children];
+    if (!$('rf').classList.contains('hidden')) els.push($('rf'));
+    if (!els.length) return bmp;
     const k = bmp.width / innerWidth;
     const c = new OffscreenCanvas(bmp.width, bmp.height);
     const g = c.getContext('2d', { willReadFrequently: true });
     g.drawImage(bmp, 0, 0);
-    for (const t of ov.children) {
+    for (const t of els) {
       const r = t.getBoundingClientRect();
       if (!r.width) continue;
       const x0 = Math.max(0, Math.floor((r.left - 6) * k)), y0 = Math.max(0, Math.floor((r.top - 4) * k));
@@ -586,7 +966,24 @@
     return createImageBitmap(c);
   }
   // 你自己點了遊戲畫面（或 🤖 點了）→ 畫面要變了，先把舊標籤拿掉
-  window.addEventListener('pointerdown', e => { if (!e.composedPath().includes(host)) clearOverlay(); }, true);
+  window.addEventListener('pointerdown', e => { if (!e.composedPath().includes(host)) { try { noteUserPick(e); } catch (err) {} clearOverlay(); } }, true);
+  // 你自己點了哪個選項（全自動送的點擊不是 isTrusted，不會算進來）：同一個畫面只記一次
+  function noteUserPick(e) {
+    const L = Learn(), r = lastRes;
+    if (!L || !LM || !e.isTrusted || S.mode === 'auto' || !r || !r.options || !r.options.length) return;
+    if (['vote', 'continue', 'shop', 'unknown'].includes(r.kind)) return;
+    const C = layout().canvas;
+    if (e.clientX > C.x + C.w * 0.66) return;
+    const i = r.options.findIndex(o => o.yt != null && e.clientY >= o.yt - 6 && e.clientY <= o.yb + 6);
+    if (i < 0) return;
+    const sig = sigOf(r);
+    if (sig === lastPickSig) return;
+    lastPickSig = sig;
+    logStep(i);
+    if (r.kind === 'combat' || r.options.length < 2) return;
+    L.picked(LM, r.options.map(o => o.pkind || ''), i, r.best);
+    saveLearn();
+  }
 
   // 🛒 商店：每樣商品的優先度與理由；⭐＝依背包狀態建議買的（依序）
   function shopHtml(sh) {
@@ -610,7 +1007,7 @@
     $('charName').value = S.charName || '';
     $('stats').innerHTML = STATS.map(st => `<span>${st}<input type="number" data-st="${st}" placeholder="?" value="${S.stats[st] === '' || S.stats[st] == null ? '' : Number(S.stats[st])}"></span>`).join('');
     const L = Object.entries(S.learned || {});
-    $('learnedTxt').textContent = L.length ? '已從畫面學到：' + L.map(([k, v]) => `${k} ${v >= 0 ? '+' : ''}${v}`).join('、') + '（優先使用）' : '';
+    $('learnedTxt').textContent = L.length ? '已學到：' + L.map(([k, v]) => `${k} ${v >= 0 ? '+' : ''}${v}`).join('、') : '';
     $('rules').value = S.customRules || '';
     $('top').value = S.mainTop; $('topVal').textContent = Math.round(S.mainTop * 100) + '%';
     $('raw').checked = !!S.showRaw;
@@ -620,18 +1017,16 @@
     $('compactOn').checked = S.compact !== false;
     $('autoLoop').checked = S.autoLoop !== false;
     $('build').value = S.build || 'solo';
-    $('ocrEngine').value = S.ocrEngine === 'paddle' ? 'paddle' : 'tesseract';
-    $('invTxt').textContent = S.inv ? invText(S.inv) : '（還沒讀過；逛商店時會自動讀）';
+    $('ocrEngine').value = ['paddle', 'paddle-cpu'].includes(S.ocrEngine) ? S.ocrEngine : 'tesseract';
+    $('invTxt').textContent = S.inv ? invText(S.inv) : '還沒讀過（逛商店時會自動讀）';
     $('playDelay').value = S.playDelay;
     $('dangerPause').checked = S.dangerPause !== false;
     $('dangerHp').value = S.dangerHp; $('dangerSan').value = S.dangerSan; $('stuckSec').value = S.stuckSec;
     $('notifyOn').checked = S.notify !== false;
     $('autoUse').checked = S.autoUse !== false;
-    $('avoidDecimal').checked = S.avoidDecimal !== false;
     $('autoCraft').checked = S.autoCraft !== false;
-    $('badLevels').value = (S.badLevels || []).join('、');
     for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) $(k).value = S[k];
-    $('runsTxt').textContent = runs.length ? `已記錄 ${runs.length} 局` : '（還沒有紀錄）';
+    $('runsTxt').textContent = runs.length ? `${runs.length} 局` : '還沒有紀錄';
   }
 
   // ---------- 分析 ----------
@@ -771,17 +1166,19 @@
     try { return await fn(); }
     finally { if (--hideHold === 0) host.style.visibility = ''; }
   }
-  async function captureBitmap(hidePanel) {
+  // format：預設 'png'（辨識文字、量顏色）；'jpeg' 只拿來看畫面有沒有變（截圖、解碼都快很多）
+  async function captureBitmap(hidePanel, format) {
     let cap;
+    const msg = { type: 'capture', format: format || 'png' };
     if (hidePanel && !hideHold) {
       host.style.visibility = 'hidden';
-      try { await nextFrame(); await nextFrame(); await sleep(30); cap = await chrome.runtime.sendMessage({ type: 'capture' }); }
+      try { await nextFrame(); await nextFrame(); await sleep(30); cap = await chrome.runtime.sendMessage(msg); }
       finally { host.style.visibility = ''; }
-    } else cap = await chrome.runtime.sendMessage({ type: 'capture' });
+    } else cap = await chrome.runtime.sendMessage(msg);
     if (!cap) throw new Error('沒有回應');
     if (cap.error) {
       needGrant = !!cap.needGrant;
-      if (cap.needGrant) setStatus('需要授權截圖：請按一下工具列上的「後室小幫手」圖示，或按 Alt+Q。', 'err');
+      if (cap.needGrant) setStatus('要先授權截圖：按工具列的小幫手圖示，或 Alt+Q。', 'err');
       else setStatus(cap.error, 'err');
       return null;
     }
@@ -837,7 +1234,7 @@
       }
       // 背包開著：順便讀身上的裝備和背包裡的東西（商店優先度要用）
       if (opened && globalThis.HulinShop && globalThis.HulinShop.ready) {
-        try { const inv = await readInvWhileOpen(); if (inv) { const keep = Object.assign({}, inv); delete keep.rowsAt; S.inv = keep; S.invAt = Date.now(); S.invFor = S.charName || ''; save(); } } catch (e) {}
+        try { const inv = await readInvWhileOpen(); if (inv) { const keep = Object.assign({}, inv); delete keep.rowsAt; noteInv(S.inv && similarName(S.invFor, S.charName) ? S.inv : null, keep); S.inv = keep; S.invAt = Date.now(); S.invFor = S.charName || ''; save(); } } catch (e) {}
       }
       });
       // 只有確定背包有打開才再按一次 B（不然反而會把它打開）
@@ -1042,9 +1439,25 @@
     } finally { busy = false; }
     return inv;
   }
+  // 比對前後兩次讀到的背包：多出來的（中間逛過商店）＝自己買的、少掉的消耗品＝用掉了、手上的武器不見了＝用壞了
+  function noteInv(prev, next) {
+    const L = Learn(), H = globalThis.HulinShop;
+    invSnap = next;
+    const mark = invShopMark; invShopMark = shopVisit;
+    if (!L || !LM || !prev || !next || !curRun || !H || !H.ready) return;
+    const d = L.invDiff(prev, next, id => { const x = H.item(id); return !!(x && x.slot === 3 && x.durability); });
+    if (shopVisit !== mark) for (const [id, n] of Object.entries(d.gained)) L.bought(LM, id, n);
+    for (const [id, n] of Object.entries(d.lost)) { const x = H.item(id); if (x && (x.slot === 0 || id === 'duct_tape' || H.mods().some(m => m.item === id))) L.used(LM, id, n); }
+    for (const w of d.broke) {
+      L.weaponBroke(LM); logEvent('break', itemName(w));
+      curRun.steps = L.pushStep(curRun.steps || [], { evt: 'broke', t: Date.now(), title: `「${itemName(w)}」壞了`, v: {}, has: L.haves(prev, H.item) });
+    }
+    saveLearn();
+  }
   function storeInv(inv) {
     const keep = Object.assign({}, inv);
     delete keep.rowsAt; delete keep.equipped; delete keep.used;
+    noteInv(S.inv && (S.invFor === (S.charName || '') || similarName(S.invFor, S.charName)) ? S.inv : null, keep);
     S.inv = keep; S.invAt = Date.now(); S.invFor = S.charName || '';
     save();
     showPlay('🎒 ' + (inv.equipped ? '穿上了 ' + inv.equipped.join('、') + '。' : '') + '背包：' + invText(keep));
@@ -1323,8 +1736,8 @@
       const have = Object.assign({}, gearHave);
       const inv = { equip: Object.fromEntries(H.EQUIP_ROWS.map(s => [s, null])), bag: have, coins: hd.left, used: Object.values(have).reduce((a, b) => a + b, 0), cap: 10, seen: true };
       const list = [...items.values()].map(r => ({ name: r.name, id: r.id, price: r.cost, canBuy: true }));
-      const picks = H.plan(inv, list, { min: 2, max: 12, build: S.build, attrs: charAttrs() });
-      lastGear = { items: H.rank(inv, list, { build: S.build, attrs: charAttrs() }), picks, left: hd.left, total: hd.total };
+      const picks = H.plan(inv, list, { min: 2, max: 12, build: S.build, attrs: charAttrs(), learn: learnFn() });
+      lastGear = { items: H.rank(inv, list, { build: S.build, attrs: charAttrs(), learn: learnFn() }), picks, left: hd.left, total: hd.total };
       render();
       showPlay('🎒 開局裝備：' + (picks.length ? '挑 ' + picks.map(p => p.item).join('、') : '沒有值得挑的'));
       // 一樣一樣按「＋」：從最上面往下找到那一列
@@ -1380,8 +1793,8 @@
       const f = c.id ? { id: c.id } : H.findItem(c.name, 0.5, c.desc);
       return { name: c.name, id: f ? f.id : undefined, price: c.price, canBuy: !c.cant && (inv.coins == null || c.price <= inv.coins), card: c };
     });
-    const ranked = H.rank(inv, list, { build: S.build, attrs: charAttrs() });
-    const plan = H.plan(inv, list, { min: 3, build: S.build, attrs: charAttrs() });
+    const ranked = H.rank(inv, list, { build: S.build, attrs: charAttrs(), learn: learnFn() });
+    const plan = H.plan(inv, list, { min: 3, build: S.build, attrs: charAttrs(), learn: learnFn() });
     return Object.assign({}, sh, { ranked, plan, invKnown: !!known, inv });
   }
 
@@ -1431,17 +1844,17 @@
     if (!S.autoPlay || !lastRes) { cancelPending(); if (/^🤖/.test(playMsg)) showPlay(''); return; }
     const t = pickTarget(lastRes);
     const sig = sigOf(lastRes);
-    if (!t.title) { cancelPending(); showPlay('🤖 這個畫面不自動點：' + t.why); return; }
+    if (!t.title) { cancelPending(); showPlay('🤖 這個畫面不點：' + t.why); return; }
     if (sig === lastClickSig) {
       if (lastRes.kind !== 'vote' && !clickRetried && Date.now() - lastClickAt > 12000) {
         clickRetried = true; lastClickSig = null; // 可能沒點到：再點一次
-      } else { showPlay(`🤖 已點「${t.title}」，等畫面變化（如果一直沒反應，請自己點一下）`); return; }
+      } else { showPlay(`🤖 已點「${t.title}」，等畫面變（沒反應就自己點一下）`); return; }
     }
     if (pending && pending.sig === sig) return;
     cancelPending();
     const delay = Math.max(0, Number(S.playDelay) || 0) * 1000;
     const end = Date.now() + delay;
-    const label = () => showPlay(`🤖 ${Math.max(0, (end - Date.now()) / 1000).toFixed(1)} 秒後點：${t.title}（按「提示」就不點）`);
+    const label = () => showPlay(`🤖 ${Math.max(0, (end - Date.now()) / 1000).toFixed(1)} 秒後點「${t.title}」（按「提示」取消）`);
     pending = { sig, t };
     label();
     pending.tick = setInterval(label, 250);
@@ -1452,6 +1865,7 @@
       lastClickSig = p.sig; lastClickAt = Date.now();
       showPlay(`🤖 已點：${p.t.title}`);
       logEvent('pick', p.t.title);
+      if (!['vote', 'continue', 'shop', 'unknown'].includes(lastRes.kind)) logStep(lastRes.options.findIndex(o => o.title === p.t.title && (p.t.y == null || o.y === p.t.y)));
       if (p.t.skill) skillUse[p.t.skill] = (skillUse[p.t.skill] || 0) + 1;
       // 技能清單：按了「返回」或已經開過兩次 → 這場不再開（避免「技能→返回→技能」一直循環）
       if (p.t.ctype === 'skillmenu' && ++skillMenuOpens >= 2) skillMenuShut = true;
@@ -1530,7 +1944,7 @@
     const warnLine = S.autoPlay && lastRaw && Array.isArray(lastRaw.main) && lastRaw.main.find(l => /簡\S?版|\S化版/.test(l.text) || /原\S版.*\S{1,2}版/.test(l.text));
     if (warnLine && Date.now() - lastClickAt > 4000) {
       lastClickAt = Date.now();
-      showPlay('🤖 內容警告：選「簡化版」（之後同類樓層都用這個；遊戲設定裡可以改）');
+      showPlay('🤖 內容警告：選「簡化版」（遊戲設定可改）');
       const C = layout().canvas;
       gameClick(C.x + 0.62 * C.w, warnLine.y);
       return;
@@ -1554,7 +1968,7 @@
       // 面板蓋到讀取範圍時，不要每秒都把面板藏起來截圖（會一閃一閃）：
       // 先不藏、截一張看「面板以外」的畫面有沒有變；有變而且停下來了，才藏面板正式讀一次
       if (hide && force !== true) {
-        const q = await captureBitmap(false);
+        const q = await captureBitmap(false, 'jpeg');
         if (!q) return;
         let qh;
         try { qh = await quickThumb(q, L); } finally { q.close(); }
@@ -1568,24 +1982,37 @@
         procForce = true;
       }
       if (hide) hiddenAt = Date.now();
-      const bmp = await captureBitmap(hide);
+      // 平常每秒先截一張 JPEG 看畫面有沒有變（沒變就到此為止）；要辨識時才另外截一張沒失真的 PNG
+      let bmp, peekThumb = null;
+      if (!procForce) {
+        const q = await captureBitmap(hide, 'jpeg');
+        if (!q) return;
+        let pk;
+        try { pk = await globalThis.HulinOcr.process(q, layout(), { key: 'tab', peek: true }); } finally { q.close(); }
+        if (pk.skipped) { if (force) setStatus('畫面還在變，等一下再試'); return; }
+        peekThumb = pk.thumb;
+        procForce = true;
+      }
+      bmp = await captureBitmap(hide);
       if (!bmp) return;
-      let resp, shopRead = null, loadTick = 0;
+      let resp, shopRead = null, loadTick = 0, sheetSeen = false;
       try {
         const lay = layout();
         // 模型還沒載好（第一次用、或剛換引擎）：狀態列顯示在載哪個、等了幾秒，不然看起來像當掉
         const ei0 = globalThis.HulinOcr.engineInfo();
         if (!ei0.loaded) {
           const t0 = Date.now(), pd = ei0.engine === 'paddle';
-          const tick = () => setStatus(`載入文字辨識模型（${pd ? 'PaddleOCR，約 36 MB' : 'Tesseract'}）…已等 ${Math.round((Date.now() - t0) / 1000)} 秒（通常 ${pd ? '5～20' : '5～10'} 秒，載完就開始分析）`);
+          const tick = () => setStatus(`載入${pd ? 'PaddleOCR' : 'Tesseract'}…${Math.round((Date.now() - t0) / 1000)} 秒（通常 ${pd ? '5～20' : '5～10'} 秒）`);
           tick(); loadTick = setInterval(tick, 1000);
         }
-        try { resp = await globalThis.HulinOcr.process(bmp, lay, { force: procForce, key: 'tab', base: chrome.runtime.getURL('') }); }
+        try { resp = await globalThis.HulinOcr.process(bmp, lay, { force: procForce, thumb: peekThumb, key: 'tab', base: chrome.runtime.getURL('') }); }
         finally { clearInterval(loadTick); }
         if (hide && !resp.skipped) { quickDirty = false; quickMoving = 0; }
         // 商店（販賣機、收費亭…）：另外讀商品卡片
         const mt = resp.skipped ? '' : resp.main.map(l => l.text).join(' ');
         if (/買好了|繼續探索|硬[幣弊]/.test(mt)) shopRead = await readShop(bmp, lay);
+        // 背包視窗開著沒（屬性條的黃色方塊；字太小 OCR 讀不出來時靠這個）：開著就顯示「往目標的路」懸浮窗
+        if (!resp.skipped && !shopRead && S.routeTarget && S.routeFloat !== false) { try { sheetSeen = !!globalThis.HulinOcr.findSheetRegion(bmp, lay); } catch (e) {} }
         // 建角色的「開局裝備」視窗：看左上角的視窗標題
         gearOpen = false;
         if (!shopRead && /點/.test(mt)) {
@@ -1606,13 +2033,14 @@
           try { readVitals(bmp, lay, resp.party); vitalsErr = ''; } catch (e) { vitalsErr = String((e && e.message) || e); }
         }
       } catch (e) {
-        setStatus('OCR 失敗：' + String((e && e.message) || e), 'err');
+        setStatus('辨識失敗：' + String((e && e.message) || e), 'err');
         return;
       } finally { bmp.close(); }
       // 選了 PaddleOCR 但載入失敗：說一次原因（已自動改用 Tesseract）
       const ei = globalThis.HulinOcr.engineInfo();
-      if (ei.want === 'paddle' && ei.error && !engineWarned) { engineWarned = true; showPlay('⚠ 新版文字辨識（PaddleOCR）無法使用，先改用舊版（狀態列會顯示 Tesseract）：' + ei.error); }
-      if (resp.skipped) { if (force) setStatus('畫面還在變化，稍後再試'); return; }
+      if (ei.want === 'paddle' && ei.error && !engineWarned) { engineWarned = true; showPlay('⚠ PaddleOCR 不能用，改用 Tesseract：' + ei.error); }
+      else if (ei.want === 'paddle' && ei.wantGpu && ei.gpuError && !engineWarned) { engineWarned = true; showPlay('⚠ PaddleOCR 用不了顯示卡，改用 CPU（較慢）：' + ei.gpuError); }
+      if (resp.skipped) { if (force) setStatus('畫面還在變，等一下再試'); return; }
       lastRaw = resp;
       updateName(Adv.detectName(resp.party));
       checkLevel(resp.party);
@@ -1633,6 +2061,14 @@
         }
       }
       lastRes = Adv.analyze(resp.main, resp.header, advCtx());
+      // 目前在哪一層：第一次讀到（或換層了）要重算「往目標的下一步」，所以再分析一次
+      const lvNow = lastRes.guide && lastRes.guide.level ? lastRes.guide.level.id : '';
+      if (lvNow && lvNow !== curLevelId) { curLevelId = lvNow; if (S.routeTarget && !S.routeFrom) lastRes = Adv.analyze(resp.main, resp.header, advCtx()); }
+      recentText.push(mainText.slice(-300)); if (recentText.length > 4) recentText.shift();
+      // 背包開著：顯示「往目標的路」懸浮窗；認出一般的遊戲畫面才收起來（懸浮窗蓋住文字時讀不到背包的字）
+      const invNow = sheetSeen || /身上的裝備|背包與裝備/.test(mainText) || (mainText.match(/頭部|身體|腳部|飾品|手套|斗篷|腰間|特殊能力/g) || []).length >= 2;
+      if (invNow !== invOpen && (invNow || lastRes.kind !== 'unknown')) { invOpen = invNow; if (!invNow) floatShut = false; }
+      updateFloat();
       if (['choice', 'shop', 'vote'].includes(lastRes.kind)) { skillUse = {}; skillMenuOpens = 0; skillMenuShut = false; }
       if (lastRes.kind === 'shop' || shopRead) {
         if (!inShop) { inShop = true; shopVisit++; shopFails = {}; lastBuy = null; boughtLog = []; }
@@ -1641,6 +2077,7 @@
           if (lastBuy && shopRead.coins != null && lastBuy.coins != null && shopRead.coins < lastBuy.coins) {
             if (S.inv) { S.inv.bag = S.inv.bag || {}; if (lastBuy.id) S.inv.bag[lastBuy.id] = (S.inv.bag[lastBuy.id] || 0) + 1; }
             if (lastBuy.id) { S.bought = S.bought || {}; S.bought[lastBuy.id] = (S.bought[lastBuy.id] || 0) + 1; }
+            if (lastBuy.id && LM && Learn()) { Learn().bought(LM, lastBuy.id, 1); saveLearn(); }
             save();
             boughtLog.push(lastBuy.item);
             logEvent('buy', lastBuy.item);
@@ -1663,12 +2100,12 @@
       if (msig !== lastMainSig) { lastMainSig = msig; lastProgressAt = Date.now(); }
       trackRun(mainText);
       const t = new Date();
-      setStatus(`更新於 ${t.toLocaleTimeString('zh-TW', { hour12: false })}（${resp.engine === 'paddle' ? 'PaddleOCR' : 'Tesseract'} ${(resp.ms / 1000).toFixed(1)} 秒，新辨識 ${resp.fresh}/${resp.lines} 行，信心 ${resp.conf}）`);
+      setStatus(`${t.toLocaleTimeString('zh-TW', { hour12: false })} 更新　${resp.engine === 'paddle' ? (resp.gpu ? 'PaddleOCR 顯示卡' : 'PaddleOCR CPU') : 'Tesseract'} ${(resp.ms / 1000).toFixed(1)} 秒　讀 ${resp.fresh}/${resp.lines} 行　信心 ${resp.conf}`);
       render();
       fresh = true; lastFreshAt = Date.now();
     } catch (e) {
       const m = String((e && e.message) || e);
-      if (/context invalidated/i.test(m)) { setStatus('擴充功能已更新，請重新整理遊戲頁', 'err'); stopLoop(); cancelPending(); }
+      if (/context invalidated/i.test(m)) { setStatus('小幫手更新了，請重新整理遊戲頁', 'err'); stopLoop(); cancelPending(); }
       else setStatus('錯誤：' + m, 'err');
     } finally { busy = false; }
     if (fresh) afterAnalysis();
@@ -1691,10 +2128,11 @@
   function needList() {
     if (!vitals || Date.now() - vitals.at > 5000) return [];
     const out = [], p = v => Math.round(v * 100) + '%';
-    if (vitals.hp != null && vitals.hp * 100 <= S.useHp) out.push(['heal', `HP 約 ${p(vitals.hp)}`]);
-    if (vitals.san != null && vitals.san * 100 <= S.useSan) out.push(['calm', `理智約 ${p(vitals.san)}`]);
-    if (vitals.food != null && vitals.food * 100 <= S.useFood) out.push(['food', `飢餓約 ${p(vitals.food)}`]);
-    if (vitals.water != null && vitals.water * 100 <= S.useWater) out.push(['water', `口渴約 ${p(vitals.water)}`]);
+    const b = useBoost();   // 習慣學習：常「倒下時回復品還沒用」就提早用
+    if (vitals.hp != null && vitals.hp * 100 <= S.useHp + b) out.push(['heal', `HP 約 ${p(vitals.hp)}`]);
+    if (vitals.san != null && vitals.san * 100 <= S.useSan + b) out.push(['calm', `理智約 ${p(vitals.san)}`]);
+    if (vitals.food != null && vitals.food * 100 <= S.useFood + b) out.push(['food', `飢餓約 ${p(vitals.food)}`]);
+    if (vitals.water != null && vitals.water * 100 <= S.useWater + b) out.push(['water', `口渴約 ${p(vitals.water)}`]);
     return out;
   }
   // 全自動、一般選項畫面：數值低就開背包用道具（連兩次量到才算；開過之後 90 秒內不再開；讀不到背包約 1 分鐘後重試，連 3 次失敗改 5 分鐘）
@@ -1937,6 +2375,7 @@
     }
     if (card.hp == null && card.san == null) return;
     vitals = { hp: card.hp, san: card.san, food: card.food, water: card.water, at: Date.now() };
+    vitLog.push(vitals); if (vitLog.length > 8) vitLog.shift();
     needN = needList().length ? needN + 1 : 0;
   }
 
@@ -1949,7 +2388,7 @@
     logEvent('pause', reason);
     if (curRun) curRun.pauses = (curRun.pauses || 0) + 1;
     setMode('hint');
-    showPlay(`⏸ 全自動已暫停：${reason}。處理完再按「🤖全自動」繼續`);
+    showPlay(`⏸ 已暫停：${reason}。處理完再按「全自動」`);
     notify('⏸ 後室小幫手：全自動暫停', reason);
   }
 
@@ -2012,6 +2451,20 @@
       const m = resultText.match(/走過\s*(\d+)\s*個/);
       if (m) curRun.layers = Number(m[1]);
     }
+    // 習慣學習：這一局怎麼結束的（猜的，可以在「📈 習慣」頁改）、結束時背包還剩什麼
+    try {
+      const L = Learn(), H = globalThis.HulinShop;
+      if (L && LM && curRun.floors.length && curRun.end - curRun.start > 60000) {
+        const g = L.guessEnd(vitLog.filter(v => curRun.end - v.at < 300000), recentText.join('\n') + '\n' + (resultText || ''));
+        const left = {};
+        if (invSnap && H && H.ready) for (const [id, n] of Object.entries(invSnap.bag || {})) { const x = H.item(id); if (n > 0 && x && (x.slot === 0 || id === 'duct_tape')) left[id] = n; }
+        L.runEnd(LM, { dead: g.dead, cause: g.cause, left, guess: true, t: curRun.end, has: L.haves(invSnap, H && H.ready ? H.item : null), coins: invSnap ? invSnap.coins : null }, curRun.steps || []);
+        curRun.cause = g.dead ? g.cause : '';
+        saveLearn();
+      }
+    } catch (e) { console.warn('[後室小幫手] 習慣學習', e); }
+    vitLog = []; recentText = []; invSnap = null;
+    delete curRun.steps;      // 選擇紀錄已經交給習慣學習（只留上一局的），掛機紀錄不用再存一份
     saveRuns();
     const r = curRun; curRun = null;
     if (S.autoPlay) notify('🏁 後室小幫手：這一局結束了', runLine(r));
@@ -2082,9 +2535,18 @@
   $('readSheet').onclick = () => readSheetNow(true);
   $('syncBtn').onclick = () => { setSync(false); readSheetNow(true); };
   $('readInv').onclick = async () => { const inv = await readInvNow('讀取背包'); $('invTxt').textContent = inv ? invText(S.inv) : '讀不到'; analyzeNow(true); };
-  $('cmp').onclick = () => { S.compact = S.compact === false; save(); applyLayout(); render(); };
   $('min').onclick = () => { S.collapsed = !S.collapsed; save(); applyLayout(); };
-  $('cfg').onclick = () => { const el = $('set'); const show = el.classList.contains('hidden'); el.classList.toggle('hidden', !show); if (show) renderSettings(); };
+  $('cfg').onclick = () => showTab(setOpen ? S.tab : 'set');
+  $('tabs').onclick = e => { const b = e.target.closest('button'); if (b) showTab(b.dataset.tab); };
+  $('rfx').onclick = () => { floatShut = true; updateFloat(); };
+  // 拖曳懸浮窗（位置會記住）
+  (() => {
+    let sx, sy, ox, oy, drag = false;
+    const el = $('rf'), bar = $('rfh');
+    bar.addEventListener('pointerdown', e => { if (e.target.tagName === 'BUTTON') return; drag = true; sx = e.clientX; sy = e.clientY; const r = el.getBoundingClientRect(); ox = r.left; oy = r.top; bar.setPointerCapture(e.pointerId); });
+    bar.addEventListener('pointermove', e => { if (!drag) return; S.floatPos = { x: Math.max(0, Math.min(innerWidth - 310, ox + e.clientX - sx)), y: Math.max(0, Math.min(innerHeight - 60, oy + e.clientY - sy)) }; el.style.left = S.floatPos.x + 'px'; el.style.top = S.floatPos.y + 'px'; });
+    bar.addEventListener('pointerup', () => { if (drag) { drag = false; save(); } });
+  })();
   $('top').oninput = () => { $('topVal').textContent = Math.round($('top').value * 100) + '%'; };
   $('saveCfg').onclick = () => {
     const nm = $('charName').value.trim();
@@ -2099,7 +2561,7 @@
     S.compact = $('compactOn').checked;
     S.autoLoop = $('autoLoop').checked;
     S.build = $('build').value || 'solo';
-    const eng = $('ocrEngine').value === 'paddle' ? 'paddle' : 'tesseract';
+    const eng = ['paddle', 'paddle-cpu'].includes($('ocrEngine').value) ? $('ocrEngine').value : 'tesseract';
     // 只有真的換引擎才切（PaddleOCR 失敗退回後，改別的設定不會一直重載；想重試就切回舊版再切新版）
     if (eng !== S.ocrEngine) { S.ocrEngine = eng; engineWarned = false; globalThis.HulinOcr.setEngine(S.ocrEngine); }
     S.playDelay = Math.max(0, Math.min(10, Number($('playDelay').value) || 0));
@@ -2109,11 +2571,9 @@
     S.stuckSec = Math.max(30, Math.min(1800, Number($('stuckSec').value) || 180));
     S.notify = $('notifyOn').checked;
     S.autoUse = $('autoUse').checked;
-    S.avoidDecimal = $('avoidDecimal').checked;
     S.autoCraft = $('autoCraft').checked;
-    S.badLevels = $('badLevels').value.split(/[,，、;；\s]+/).map(x => x.trim()).filter(Boolean);
     for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) S[k] = Math.max(0, Math.min(95, Number($(k).value) || 0));
-    save(); $('set').classList.add('hidden');
+    save(); setOpen = false; applyLayout();
     if (lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
     analyzeNow(true);
   };
@@ -2155,14 +2615,17 @@
   });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') startLoop(); else stopLoop(); });
 
-  // 本機攻略資料庫（data/guide.json，約 11 MB，解析不到 1 秒）
+  // 本機攻略資料庫（data/guide.json.gz：11 MB 的 JSON 用 gzip 壓成 2.7 MB，載入時解壓，解析不到 1 秒）
   let guideErr = '';
   async function loadGuide() {
     const G = globalThis.HulinGuide;
     if (!G || G.ready) return;
     try {
-      const resp = await fetch(chrome.runtime.getURL('data/guide.json'));
-      G.load(await resp.json());
+      const resp = await fetch(chrome.runtime.getURL('data/guide.json.gz'));
+      if (!resp.ok) throw new Error('讀不到 guide.json.gz（' + resp.status + '）');
+      const db = await new Response(resp.body.pipeThrough(new DecompressionStream('gzip'))).json();
+      G.load(db);
+      try { if (globalThis.HulinRoute) globalThis.HulinRoute.load(db, G); } catch (e) { console.warn('[後室小幫手] 路線圖', e); }
       if (lastRaw) lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx());
     } catch (e) { guideErr = String((e && e.message) || e); }
     render();
@@ -2181,13 +2644,13 @@
   // 查詢頁資料（data/ref.json）：戰鬥時用怪物前綴詞條、弱點／抗性
   async function loadRef() {
     if (globalThis.HulinRef) return;
-    try { const r = await (await fetch(chrome.runtime.getURL('data/ref.json'))).json(); globalThis.HulinRef = { affixes: r.affixes, enemies: r.enemies }; } catch (e) { console.warn('[後室小幫手] ref.json', e); }
+    try { const r = await (await fetch(chrome.runtime.getURL('data/ref.json'))).json(); globalThis.HulinRef = { affixes: r.affixes, enemies: r.enemies, quests: r.quests || [] }; renderTab(); } catch (e) { console.warn('[後室小幫手] ref.json', e); }
   }
 
   (async () => {
     await load();
     document.documentElement.appendChild(host);
-    applyLayout(); setStatus(statusMsg); render();
+    applyLayout(); setStatus(statusMsg); render(); renderTab();
     startLoop();
     loadGuide();
     loadItems();

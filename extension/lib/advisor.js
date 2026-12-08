@@ -472,6 +472,9 @@
     const GG = root.HulinGuide;
     if (!res.guide && GG && GG.ready) res.guide = { level: GG.levelInfo(GG.levelId(scr.levelText)), event: null, options: [], hints: [] };
 
+    // 個人化：避開清單、目標房間、習慣學習（lib/prefs.js）
+    if (root.HulinPrefs) { try { root.HulinPrefs.adjust(res, settings); } catch (e) { if (root.console) root.console.warn('[後室小幫手] prefs', e); } }
+
     // 每個選項在畫面上的位置（自動點選用）；rows＝選項框裡的每一列（含「繼續」）
     res.options.forEach((o, i) => { const so = scr.options[i]; if (so && so.y != null) { o.x = so.x; o.y = so.y; o.xl = so.xl; o.xr = so.xr; o.yt = so.yt; o.yb = so.yb; } });
     res.rows = scr.options;
@@ -542,6 +545,8 @@
   function combatDecide(c, kinds, options, settings) {
     const vit = settings.vitals || null;
     const hpF = vit && vit.hp != null ? vit.hp : null;
+    // 體力低於多少就逃：預設 35%；習慣學習發現你常因「不逃」出事時會往上調（settings.fleeAt）
+    const fleeAt = settings.fleeAt != null ? settings.fleeAt : 0.35;
     const used = settings.usedSkills || {};
     const hitP = c.hit ? c.hit.p : null;
     const steps = [];
@@ -562,7 +567,7 @@
       const pickOf = k => ready.find(x => x.k.skill.kind === k);
       let pk = null, why2 = '';
       if (hpF != null && hpF <= 0.6 && pickOf('heal')) { pk = pickOf('heal'); why2 = `回復技能，HP 約 ${pct(hpF)}`; }
-      else if (hpF != null && hpF <= 0.35 && pickOf('escape')) { pk = pickOf('escape'); why2 = `HP 只剩約 ${pct(hpF)}，用逃脫技能`; }
+      else if (hpF != null && hpF <= fleeAt && pickOf('escape')) { pk = pickOf('escape'); why2 = `HP 只剩約 ${pct(hpF)}，用逃脫技能`; }
       else if (pickOf('attack')) { pk = pickOf('attack'); why2 = '攻擊技能' + wNote(pk.i); }
       else if (pickOf('defend')) { pk = pickOf('defend'); why2 = '防禦技能'; }
       if (pk) { steps.push(`② 技能清單：用「${name(pk.i)}」（${why2}）`); return { pick: pk.i, steps, summary: `放技能「${name(pk.i)}」` }; }
@@ -572,7 +577,7 @@
 
     // ① 要不要逃
     const why = [];
-    if (hpF != null && hpF <= 0.35) why.push(`HP 只剩約 ${pct(hpF)}`);
+    if (hpF != null && hpF <= fleeAt) why.push(`HP 只剩約 ${pct(hpF)}`);
     if (hitP != null && hitP < 0.35) why.push(`命中只有 ${pct(hitP)}`);
     if (c.fleeHint) why.push(c.fleeHint);
     const iRun = idx('flee');
