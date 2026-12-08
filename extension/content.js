@@ -965,11 +965,33 @@
     return (best ? '⭐ ' + (parts.length ? '' : '推薦') : '') + parts.join('　');
   }
   // 選項文字的右端：OCR 行的右緣常被背景雜訊顆粒拉長 → 用「字數×字寬（≈行高）」估，取兩者較小的
-  function textEnd(o) {
-    if (o.xl == null) return o.xr != null ? o.xr : null;
-    const cw = o.yb != null ? (o.yb - o.yt) * 1.05 : 18;
-    const n = [...String(o.title || '')].reduce((a, ch) => a + (/\s/.test(ch) ? 0.4 : /[!-~]/.test(ch) ? 0.55 : 1), 0);
-    return Math.min(o.xr != null ? o.xr : Infinity, o.xl + n * cw);
+  // 標籤的位置要穩：每次辨識量到的行高、左右緣都會差幾個像素（背景雜訊、標籤自己被塗掉的地方），
+  // 直接拿來算，標籤就會跳來跳去。做法：
+  //   ① 字寬用「這個畫面所有選項行高的中位數」，同一個視窗大小只會變大不會變小；左緣用所有選項共同的左緣
+  //   ② 不用 OCR 量到的右緣（最不穩）
+  //   ③ 同一列（位置差不多、字數一樣）算過就沿用上次的位置，畫面換了才重算
+  const titleLen = o => [...String(o.title || '')].reduce((a, ch) => a + (/\s/.test(ch) ? 0.4 : /[!-~]/.test(ch) ? 0.55 : 1), 0);
+  let tagCw = { h: 0, cw: 0 }, tagPos = { key: '', rows: [] };
+  function tagLayout(opts, C) {
+    const key = [Math.round(C.x), Math.round(C.y), Math.round(C.w), Math.round(C.h)].join(',');
+    if (tagPos.key !== key) tagPos = { key, rows: [] };
+    if (tagCw.h !== Math.round(C.h)) tagCw = { h: Math.round(C.h), cw: 0 };
+    const med = a => { const v = a.slice().sort((x, y) => x - y); return v.length ? v[Math.floor(v.length / 2)] : null; };
+    const hs = opts.filter(o => o.yb != null && o.yt != null).map(o => o.yb - o.yt);
+    const cwNow = hs.length ? Math.max(C.h * 0.015, Math.min(C.h * 0.036, med(hs) * 1.08)) : 18;
+    tagCw.cw = Math.max(tagCw.cw, cwNow);
+    const cw = tagCw.cw, xl0 = med(opts.filter(o => o.xl != null).map(o => o.xl));
+    const rows = opts.map(o => {
+      if (o.y == null) return null;
+      const n = titleLen(o);
+      // 沿用上次的位置；除非字寬後來量到明顯比較大（一開始估太小，標籤會壓到字）
+      const old = tagPos.rows.find(p => p && Math.abs(p.y - o.y) <= 8 && Math.abs(p.n - n) <= 1.2);
+      if (old && cw <= old.cw * 1.1) return old;
+      const xl = o.xl != null && xl0 != null && Math.abs(o.xl - xl0) <= cw ? o.xl : xl0;
+      return { y: o.y, n, cw, left: xl != null ? Math.round(xl + n * cw + 18) : null, top: Math.round(o.y) };
+    });
+    tagPos.rows = rows.filter(Boolean);
+    return rows;
   }
   function renderOverlay() {
     const ov = $('ov');
@@ -994,14 +1016,14 @@
       // 選項列很擠（小視窗）時標籤只放一行，不然會蓋到上下的選項
       const ys = r.options.map(o => o.y).filter(y => y != null).sort((a, b) => a - b);
       const pitch = ys.length > 1 ? Math.min(...ys.slice(1).map((y, k) => y - ys[k])) : 99;
+      const pos = tagLayout(r.options, C);
       r.options.forEach((o, i) => {
-        if (o.y == null) return;
+        if (o.y == null || !pos[i]) return;
         const t = optTag(o, i === r.best, r);
         if (!t) return;
-        let left = textEnd(o);
-        left = left != null ? left + 18 : rowRight - 320;
+        let left = pos[i].left != null ? pos[i].left : rowRight - 320;
         if (rowRight - left < 200) left = rowRight - 320;
-        h += `<div class="tag${i === r.best ? ' best' : ''}${o.avoid ? ' avoid' : o.route ? ' goal' : ''}${pitch < 46 ? ' one' : ''}" style="left:${Math.round(left)}px;top:${o.y}px;max-width:${Math.round(rowRight - left)}px">${t}</div>`;
+        h += `<div class="tag${i === r.best ? ' best' : ''}${o.avoid ? ' avoid' : o.route ? ' goal' : ''}${pitch < 46 ? ' one' : ''}" style="left:${Math.round(left)}px;top:${pos[i].top}px;max-width:${Math.round(rowRight - left)}px">${t}</div>`;
       });
     }
     ov.innerHTML = h;
