@@ -103,6 +103,27 @@
 
       // ③ 習慣學習
       o.pkind = optionKind(o);
+      // ⑤ 玩法模式：逃跑避戰＝能不打就不打；戰鬥＝主動去打怪（打怪拿經驗和掉落）
+      const style = settings.playstyle || 'balance';
+      if (style !== 'balance') {
+        const fightIn = o.pkind === '戰鬥' || /戰鬥/.test(String(g.success || '')) || !!(g.path && /戰鬥/.test(g.path.text || ''));
+        const fightMaybe = !fightIn && /戰鬥/.test(String(g.failure || ''));
+        const sneak = /繞|躲|避開|悄悄|安靜|溜|逃|藏/.test(o.title);
+        const enemy = /怪|東西|聲音|影子|獵犬|嗡嗡|實體|腳步聲/.test(o.title) && !sneak;
+        let adj = 0, note = '';
+        if (style === 'flee') {
+          if (fightIn) { adj = -3; note = '🏃 逃跑避戰：會打起來'; }
+          else if (fightMaybe) { adj = -1.2; note = '🏃 逃跑避戰：失敗會打起來'; }
+          else if (sneak) { adj = 0.6; note = '🏃 逃跑避戰：繞開／躲開'; }
+          if (o.check && o.check.stat && /敏捷|感知/.test(o.check.stat)) { adj += 0.3; note = note || `🏃 逃跑避戰：${o.check.stat}檢定`; }
+        } else if (style === 'fight') {
+          if (fightIn) { adj = 2.5; note = '⚔ 戰鬥模式：主動迎戰'; }
+          else if (fightMaybe) { adj = 0.8; note = '⚔ 戰鬥模式：可能打起來'; }
+          else if (enemy) { adj = 0.6; note = '⚔ 戰鬥模式：往有東西的地方'; }
+          else if (sneak) { adj = -0.4; note = '⚔ 戰鬥模式：不躲'; }
+        }
+        if (adj) { o.score += adj; o.hits.push({ score: adj, note, src: '模式', mode: true }); }
+      }
       // ④ 實戰紀錄（lib/seen.js）：這個選項以前實際發生過跟攻略不一樣的事
       if (Sn && settings.seen) {
         const rec = Sn.lookup(settings.seen, res.guide && res.guide.level ? res.guide.level.id : '', o.title);

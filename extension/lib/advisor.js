@@ -559,8 +559,10 @@
   function combatDecide(c, kinds, options, settings) {
     const vit = settings.vitals || null;
     const hpF = vit && vit.hp != null ? vit.hp : null;
-    // 體力低於多少就逃：預設 35%；習慣學習發現你常因「不逃」出事時會往上調（settings.fleeAt）
-    const fleeAt = settings.fleeAt != null ? settings.fleeAt : 0.35;
+    // 玩法模式（settings.playstyle）：flee＝逃跑避戰（一開打就先用逃脫技能、再逃跑）、fight＝戰鬥（不輕易逃，體力很低才逃）、balance＝均衡
+    const style = settings.playstyle || 'balance';
+    // 體力低於多少就逃：預設 35%；習慣學習發現你常因「不逃」出事時會往上調（settings.fleeAt）；戰鬥模式只在 15% 以下才逃
+    const fleeAt = style === 'fight' ? 0.15 : settings.fleeAt != null ? settings.fleeAt : 0.35;
     const used = settings.usedSkills || {};
     const hitP = c.hit ? c.hit.p : null;
     const steps = [];
@@ -581,7 +583,7 @@
       const pickOf = k => ready.find(x => x.k.skill.kind === k);
       let pk = null, why2 = '';
       if (hpF != null && hpF <= 0.6 && pickOf('heal')) { pk = pickOf('heal'); why2 = `回復技能，HP 約 ${pct(hpF)}`; }
-      else if (hpF != null && hpF <= fleeAt && pickOf('escape')) { pk = pickOf('escape'); why2 = `HP 只剩約 ${pct(hpF)}，用逃脫技能`; }
+      else if (((hpF != null && hpF <= fleeAt) || style === 'flee') && pickOf('escape')) { pk = pickOf('escape'); why2 = style === 'flee' ? '逃跑避戰模式，用逃脫技能' : `HP 只剩約 ${pct(hpF)}，用逃脫技能`; }
       else if (pickOf('attack')) { pk = pickOf('attack'); why2 = '攻擊技能' + wNote(pk.i); }
       else if (pickOf('defend')) { pk = pickOf('defend'); why2 = '防禦技能'; }
       if (pk) { steps.push(`② 技能清單：用「${name(pk.i)}」（${why2}）`); return { pick: pk.i, steps, summary: `放技能「${name(pk.i)}」` }; }
@@ -591,8 +593,9 @@
 
     // ① 要不要逃
     const why = [];
+    if (style === 'flee') why.push('逃跑避戰模式');
     if (hpF != null && hpF <= fleeAt) why.push(`HP 只剩約 ${pct(hpF)}`);
-    if (hitP != null && hitP < 0.35) why.push(`命中只有 ${pct(hitP)}`);
+    if (style !== 'fight' && hitP != null && hitP < 0.35) why.push(`命中只有 ${pct(hitP)}`);
     if (c.fleeHint) why.push(c.fleeHint);
     const iRun = idx('flee');
     const fleeP = c.flee ? c.flee.p : null;
@@ -603,10 +606,12 @@
     });
     const runs = esc.concat(iRun >= 0 ? [{ i: iRun, p: fleeP, skill: false }] : []).sort((a, b) => (b.p == null ? 0.5 : b.p) - (a.p == null ? 0.5 : a.p));
     // 命中不高、逃跑很穩：也逃（舊規則）
-    const easyRun = hitP != null && hitP < 0.55 && runs.length && runs[0].p != null && runs[0].p >= 0.65;
+    const easyRun = style !== 'fight' && hitP != null && hitP < 0.55 && runs.length && runs[0].p != null && runs[0].p >= 0.65;
+    // 逃跑避戰：逃脫技能（例如「撤退路線」）優先，再來才是一般逃跑；成功率低也照逃
+    if (style === 'flee' && runs.length) runs.sort((a, b) => (b.skill - a.skill) || ((b.p == null ? 0.5 : b.p) - (a.p == null ? 0.5 : a.p)));
     if ((why.length || easyRun) && runs.length) {
       const r = runs[0];
-      if (r.p == null || r.p >= 0.45) {
+      if (style === 'flee' || r.p == null || r.p >= 0.45) {
         steps.push(`① 逃跑：要逃（${why.join('、') || `命中 ${pct(hitP)}，逃跑比較穩`}）→ ${r.skill ? `用技能「${name(r.i)}」` : '逃跑'}${r.p != null ? `，成功率約 ${pct(r.p)}` : ''}`);
         return { pick: r.i, steps, summary: `逃：${r.skill ? '技能「' + name(r.i) + '」' : '逃跑'}${r.p != null ? '（約 ' + pct(r.p) + '）' : ''}` };
       }
@@ -637,7 +642,7 @@
     // ③ 攻擊
     const iAtk = idx('attack');
     if (iAtk >= 0) {
-      if (hitP != null && hitP < 0.35 && idx('defend') >= 0) { steps.push(`③ 命中只有 ${pct(hitP)}：先防禦`); return { pick: idx('defend'), steps, summary: '先防禦' }; }
+      if (style !== 'fight' && hitP != null && hitP < 0.35 && idx('defend') >= 0) { steps.push(`③ 命中只有 ${pct(hitP)}：先防禦`); return { pick: idx('defend'), steps, summary: '先防禦' }; }
       steps.push(`③ 攻擊${hitP != null ? `（命中 ${pct(hitP)}）` : ''}`);
       return { pick: iAtk, steps, summary: `攻擊${hitP != null ? '（命中 ' + pct(hitP) + '）' : ''}` };
     }

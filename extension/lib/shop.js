@@ -309,7 +309,30 @@
     solo: { name: '單人求生', stats: ['敏捷', '感知', '智力', '魅力', '體質', '力量'] },
     support: { name: '多人輔助', stats: ['魅力', '感知', '智力', '敏捷', '體質', '力量'] },
     combat: { name: '戰鬥', stats: ['力量', '敏捷', '體質', '感知', '智力', '魅力'] },
+    // 玩法模式用的配點順序
+    flee: { name: '逃跑避戰', stats: ['敏捷', '感知', '體質', '智力', '魅力', '力量'] },
+    fight: { name: '戰鬥', stats: ['力量', '敏捷', '體質', '感知', '智力', '魅力'] },
   };
+  // 玩法模式 → 商店倍率：逃跑避戰＝逃跑／先攻／敏捷／感知的東西；戰鬥＝武器、傷害、命中、護甲、力量／敏捷／體質
+  function styleMult(id, style) {
+    const x = it(id);
+    if (!x || !style || style === 'balance') return { k: 1 };
+    const bonus = x.attrBonus ? ATTR.filter((a, i) => x.attrBonus[i] > 0) : [];
+    if (style === 'flee') {
+      if (x.fleeBonus || x.initiative) return { k: 1.6, why: '逃跑避戰：逃跑／先攻' };
+      if (bonus.some(a => a === '敏捷' || a === '感知')) return { k: 1.45, why: `逃跑避戰：加${bonus.filter(a => a === '敏捷' || a === '感知').join('、')}` };
+      if (x.slot === 0 && (x.heal || x.calm)) return { k: 1.15, why: '逃跑避戰：回復' };
+      if (x.slot === 3 || x.combatDamage) return { k: 0.7, why: '逃跑避戰：不打架' };
+    }
+    if (style === 'fight') {
+      if (x.slot === 3 || x.combatDamage || x.accuracy) return { k: 1.5, why: '戰鬥模式：武器／傷害' };
+      if (x.armor) return { k: 1.35, why: '戰鬥模式：護甲' };
+      if (id === 'duct_tape' || DB.mods.some(m => m.item === id)) return { k: 1.35, why: '戰鬥模式：修／強化武器' };
+      if (bonus.some(a => ['力量', '敏捷', '體質'].includes(a))) return { k: 1.35, why: `戰鬥模式：加${bonus.filter(a => ['力量', '敏捷', '體質'].includes(a)).join('、')}` };
+      if (x.fleeBonus && !x.armor) return { k: 0.85 };
+    }
+    return { k: 1 };
+  }
   const ATTR = ['力量', '敏捷', '體質', '感知', '智力', '魅力'];
   function buildMult(id, build) {
     const x = it(id);
@@ -397,7 +420,11 @@
       const b = baseScore(inv, f.id, ctx);
       let score = b.score;
       const why = b.why.slice();
-      if (score > 0 && opts.build) {
+      // 玩法模式不是均衡時，用模式的倍率取代流派的倍率（兩個一起乘會加太多）
+      if (score > 0 && opts.playstyle && opts.playstyle !== 'balance') {
+        const m = styleMult(f.id, opts.playstyle);
+        if (m.k !== 1) { score *= m.k; if (m.why) why.push(m.why); }
+      } else if (score > 0 && opts.build) {
         const m = buildMult(f.id, opts.build);
         if (m.k !== 1) { score *= m.k; if (m.why) why.push(m.why); }
       }

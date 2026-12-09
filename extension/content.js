@@ -35,7 +35,8 @@
     build: 'solo',   // 流派：solo 單人求生／support 多人輔助／combat 戰鬥（影響購買優先度與升級配點建議）
     // 頁籤、路線速查（目標房間、手動指定的出發層、開背包時的懸浮窗）、習慣學習
     tab: 'main', routeTarget: '', routeQuest: '', routeFrom: '', routeFloat: true, floatPos: null, learnOn: true,
-    lowMem: false,   // 省記憶體模式：只開 1 個辨識 worker、截圖縮小（記憶體小的電腦會自動開）
+    lowMem: false,
+    playstyle: 'balance',   // 玩法模式：balance 均衡／flee 逃跑避戰／fight 戰鬥（影響選項、戰鬥、商店、配點）   // 省記憶體模式：只開 1 個辨識 worker、截圖縮小（記憶體小的電腦會自動開）
     ocrEngine: 'tesseract',   // 文字辨識：tesseract（舊版）／paddle（PaddleOCR，比較準；能用顯示卡就用）／paddle-cpu（PaddleOCR 只用 CPU）
   };
   let S = JSON.parse(JSON.stringify(DEFAULTS));
@@ -76,6 +77,13 @@
   const learnFn = () => (LM && S.learnOn !== false && Learn() ? (id, x, o) => Learn().itemMult(LM, id, x, o) : null);
   const useBoost = () => (LM && S.learnOn !== false && Learn() ? Learn().useBoost(LM) : 0);
   function saveLearn() { clearTimeout(learnSaveT); learnSaveT = setTimeout(() => { if (LM) chrome.storage.local.set({ hulinLearn: LM }).catch(() => {}); }, 1200); }
+  const STYLE_TXT = {
+    balance: '照現在的狀況選當下或短期最好的；商店和配點照「角色」裡的流派。',
+    flee: '選項：會打起來的大扣分、繞開躲開的加分。戰鬥：一開打就先用逃脫技能（例如撤退路線），再逃跑。商店：逃跑、先攻、敏捷、感知優先。配點：敏捷→感知→體質…',
+    fight: '選項：會打起來的加分、主動往有東西的地方走。戰鬥：技能和攻擊優先，體力 15% 以下才逃。商店：武器、護甲、修武器、力量／敏捷／體質優先。配點：力量→敏捷→體質…',
+  };
+  // 升級配點的順序：玩法模式不是均衡就照模式（逃跑避戰：敏捷→感知…；戰鬥：力量→敏捷→體質…），均衡照流派
+  const statKey = () => (S.playstyle === 'flee' || S.playstyle === 'fight' ? S.playstyle : S.build || 'solo');
   const learnM = () => (LM && S.learnOn !== false && Learn() ? LM : null);
   // 實戰紀錄（lib/seen.js，存在 hulinSeen）：選了之後實際發生的事跟攻略不一樣就記下來。obs＝剛選完、正在等結果的那一筆
   let SEEN = {}, seenSaveT = null, obs = null;
@@ -363,7 +371,7 @@
         <label>屬性加值（空白＝自動學）</label>
         <div class="stats" id="stats"></div>
         <div class="hint" id="learnedTxt"></div>
-        <div class="acts"><button id="readSheet" title="按 B 開背包讀，讀完關上">讀角色屬性</button><button id="clrLearn">清除學到的加值</button></div>
+        <div class="acts"><button id="readSheet" title="按 B 開背包讀，讀完關上">讀角色屬性</button><button id="spendStat" title="開背包，照玩法模式／流派的順序加一點屬性">加一點屬性</button><button id="clrLearn">清除學到的加值</button></div>
         <label class="ck"><input type="checkbox" id="autoSheet"><span>缺屬性時同步<div class="hint">全自動：自己開背包讀。提示：顯示「同步」按鈕。</div></span></label>
         <label>流派</label>
         <select id="build"><option value="solo">單人求生（敏捷→感知→智力）</option><option value="support">多人輔助（魅力→感知→智力）</option><option value="combat">戰鬥（力量→敏捷→體質）</option></select>
@@ -375,6 +383,10 @@
         <label class="ck"><input type="checkbox" id="overlayOn"><span>在遊戲畫面上標出結果與推薦</span></label>
         <label class="ck"><input type="checkbox" id="notifyOn"><span>暫停或結束時發桌面通知</span></label>
       </div></details>
+      <details class="grp" open><summary>玩法模式</summary><div class="gb">
+        <select id="playstyle"><option value="balance">均衡（看當下狀況選最好的）</option><option value="flee">逃跑避戰（躲開敵人、點敏捷和感知）</option><option value="fight">戰鬥（主動打怪、點力量／敏捷／體質）</option></select>
+        <div class="hint" id="playstyleTxt"></div></div>
+      </details>
       <details class="grp"><summary>全自動</summary><div class="gb">
         <label class="ck"><input type="checkbox" id="autoBuy"><span>商店自動購買</span></label>
         <label class="ck"><input type="checkbox" id="autoCraft"><span>自動合成划算的配方</span></label>
@@ -678,8 +690,8 @@
     }
     const who = S.charName ? esc(S.charName) : '（還沒認出角色）';
     const src = S.sheet && S.sheetFor === S.charName ? '（已讀到角色屬性）' : '';
-    const H = globalThis.HulinShop, B = H && H.BUILDS && H.BUILDS[S.build || 'solo'];
-    const up = levelUpPending && B ? `<div class="n good">⬆ 升級有屬性點可以配：建議加「${esc(H.nextStatPoint(S.sheet, S.build))}」（${esc(B.name)}：${esc(B.stats.join('→'))}）</div>` : '';
+    const H = globalThis.HulinShop, B = H && H.BUILDS && H.BUILDS[statKey()];
+    const up = levelUpPending && B ? `<div class="n good">⬆ 升級有屬性點可以配：建議加「${esc(H.nextStatPoint(S.sheet, statKey()))}」（${esc(B.name)}：${esc(B.stats.join('→'))}）</div>` : '';
     const vc = v => v == null ? '?' : `<span class="${v <= 0.3 ? 'bad' : v <= 0.6 ? 'mid' : 'good'}">${Math.round(v * 100)}%</span>`;
     const vit = vitals && (vitals.hp != null || vitals.san != null) ? `<div class="n">❤ HP ${vc(vitals.hp)}　🧠 理智 ${vc(vitals.san)}${vitals.food != null ? `　🍞 ${vc(vitals.food)}` : ''}${vitals.water != null ? `　💧 ${vc(vitals.water)}` : ''}</div>` : '';
     return up + vit + `<div class="n dim">👤 ${who}：${parts.length ? esc(parts.join('、')) : '還沒有擲骰紀錄，加值先當 +0'}${parts.some(p => p.endsWith('*')) ? '（* 手動填的）' : ''}${src}</div>`;
@@ -856,8 +868,8 @@
     if (vitals) h += vitalHtml('❤', vitals.hp, 'HP') + vitalHtml('🧠', vitals.san, '理智') +
       (vitals.food != null ? vitalHtml('🍞', vitals.food, '飢餓（飽足度，約略）') : '') + (vitals.water != null ? vitalHtml('💧', vitals.water, '口渴（約略）') : '');
     h += '</div>';
-    const H = globalThis.HulinShop, B = H && H.BUILDS && H.BUILDS[S.build || 'solo'];
-    if (levelUpPending && B) h += `<div class="sum">⬆ 升級：加「${esc(H.nextStatPoint(S.sheet, S.build))}」</div>`;
+    const H = globalThis.HulinShop, B = H && H.BUILDS && H.BUILDS[statKey()];
+    if (levelUpPending && B) h += `<div class="sum">⬆ 升級：加「${esc(H.nextStatPoint(S.sheet, statKey()))}」</div>`;
     if (r.summary) h += `<div class="sum line1" title="${esc(r.summary)}">${esc(r.summary)}</div>`;
     h += prefBanners(r);
     const tips = (r.level ? r.level.tips.slice() : []);
@@ -1127,6 +1139,8 @@
     $('compactOn').checked = S.compact !== false;
     $('autoLoop').checked = S.autoLoop !== false;
     $('build').value = S.build || 'solo';
+    $('playstyle').value = ['flee', 'fight'].includes(S.playstyle) ? S.playstyle : 'balance';
+    $('playstyleTxt').textContent = STYLE_TXT[$('playstyle').value];
     $('ocrEngine').value = ['paddle', 'paddle-cpu'].includes(S.ocrEngine) ? S.ocrEngine : 'tesseract';
     $('invTxt').textContent = S.inv ? invText(S.inv) : '還沒讀過（逛商店時會自動讀）';
     $('playDelay').value = S.playDelay;
@@ -1159,7 +1173,7 @@
     if (lvSeen && lv === lvSeen + 1) {
       levelUpPending = true;
       const H = globalThis.HulinShop;
-      if (H && H.nextStatPoint) showPlay(`⬆ 升到 Lv${lv}：建議把屬性點加在「${H.nextStatPoint(S.sheet, S.build)}」（流派：${H.BUILDS[S.build || 'solo'].name}）`);
+      if (H && H.nextStatPoint) showPlay(`⬆ 升到 Lv${lv}：建議把屬性點加在「${H.nextStatPoint(S.sheet, statKey())}」（流派：${H.BUILDS[statKey()].name}）`);
       setTimeout(() => { levelUpPending = false; }, 180000);
     }
     lvSeen = lv;
@@ -1321,6 +1335,66 @@
     }
     const id = g.getImageData(0, 0, cw, ch);
     return globalThis.HulinPre.thumbHash({ data: id.data, width: cw, height: ch });
+  }
+
+  // ---------- 升級：開背包加一點屬性 ----------
+  // 升級的加點畫面還沒實際看過：照常理在背包的屬性區找「＋」（同一列數字右邊的加號，或寫著剩幾點的那一行），找不到就不點、請使用者截圖。
+  let statSpentLv = -1, statLog = [];
+  async function spendStatPoint(manual) {
+    if (busy) { await sleep(300); if (busy) return; }
+    busy = true;
+    cancelPending();
+    const H = globalThis.HulinShop, O = globalThis.HulinOcr, base = chrome.runtime.getURL('');
+    const want = H.nextStatPoint(S.sheet, statKey());
+    const nk = t => String(t || '').replace(/[^\u3400-\u9fffA-Za-z0-9+＋]/g, '');
+    let done = false, opened = false, info = '';
+    try {
+      showPlay(`⬆ 加屬性點：打開背包，加「${want}」…`);
+      await gameKey('b', 'KeyB', 66);
+      await sleep(700);
+      await withPanelHidden(async () => {
+        for (let attempt = 0; attempt < 3 && !done; attempt++) {
+          if (attempt) await sleep(600);
+          const bmp = await captureBitmap(true);
+          if (!bmp) continue;
+          try {
+            const lay = layout();
+            const reg = O.findSheetRegion(bmp, lay);
+            if (!reg) continue;
+            opened = true;
+            // 屬性區往右、往上下多讀一點：加號在數字右邊，「剩 N 點」可能在標題旁邊或屬性區下面
+            const area = { x0: reg.x0, x1: Math.min(0.62, reg.x1 + (reg.x1 - reg.x0) * 0.6), y0: Math.max(0, reg.y0 - 0.05), y1: Math.min(1, reg.y1 + 0.08) };
+            const ls = await O.ocrRegion(bmp, lay, area, { base, maxLines: 30 });
+            info = ls.map(l => l.text).join('｜').slice(0, 200);
+            const row = ls.find(l => nk(l.text).includes(want)) || ls.find(l => nk(l.text).startsWith(want[0]) && /\d/.test(l.text));
+            if (!row) continue;
+            const h = Math.max(8, (row.yb || row.y + 8) - (row.yt || row.y - 8));
+            // 同一列另外一個只有「＋」的格子，或這一列最後面是「＋」（後面沒有數字，不是「2 +1=3」的加成）
+            const lone = ls.find(l => l !== row && /^[+＋]$/.test(l.text.trim()) && Math.abs(l.y - row.y) < h);
+            const tail = /[+＋]\s*$/.test(row.text.trim());
+            if (!lone && !tail) continue;
+            const x = lone ? lone.x : row.xr - h * 0.5;
+            await gameClick(x, row.y);
+            statLog.push(`${new Date().toLocaleTimeString('zh-TW', { hour12: false })} ${want}：點 (${Math.round(x)},${row.y})`);
+            await sleep(600);
+            done = true;
+          } finally { bmp.close(); }
+        }
+      });
+      if (opened) { await gameKey('b', 'KeyB', 66); await sleep(500); }
+      if (done) {
+        if (S.sheet) { S.sheet[want] = (S.sheet[want] || 0) + 1; save(); }
+        levelUpPending = false;
+        logEvent('stat', want);
+        showPlay(`⬆ 已加一點「${want}」（${H.BUILDS[statKey()].name}：${H.BUILDS[statKey()].stats.join('→')}）`);
+        setTimeout(() => { if (/^⬆ 已加/.test(playMsg)) showPlay(''); }, 6000);
+      } else {
+        statLog.push('找不到：' + info);
+        showPlay(opened ? `⬆ 背包裡找不到加屬性點的「＋」，這次先不點。請自己加「${want}」，並在背包開著時截圖給我，我照畫面修正。` : '⬆ 背包沒有打開，這次先不加點。');
+      }
+    } catch (e) {
+      showPlay('⬆ 加屬性點失敗：' + String((e && e.message) || e));
+    } finally { busy = false; }
   }
 
   // ---------- 讀角色屬性：按 B 開背包 → 讀左邊的屬性區 → 再按 B 關掉 ----------
@@ -1855,8 +1929,8 @@
       const have = Object.assign({}, gearHave);
       const inv = { equip: Object.fromEntries(H.EQUIP_ROWS.map(s => [s, null])), bag: have, coins: hd.left, used: Object.values(have).reduce((a, b) => a + b, 0), cap: 10, seen: true };
       const list = [...items.values()].map(r => ({ name: r.name, id: r.id, price: r.cost, canBuy: true }));
-      const picks = H.plan(inv, list, { min: 2, max: 12, build: S.build, attrs: charAttrs(), learn: learnFn() });
-      lastGear = { items: H.rank(inv, list, { build: S.build, attrs: charAttrs(), learn: learnFn() }), picks, left: hd.left, total: hd.total };
+      const picks = H.plan(inv, list, { min: 2, max: 12, build: S.build, playstyle: S.playstyle, attrs: charAttrs(), learn: learnFn() });
+      lastGear = { items: H.rank(inv, list, { build: S.build, playstyle: S.playstyle, attrs: charAttrs(), learn: learnFn() }), picks, left: hd.left, total: hd.total };
       render();
       showPlay('🎒 開局裝備：' + (picks.length ? '挑 ' + picks.map(p => p.item).join('、') : '沒有值得挑的'));
       // 一樣一樣按「＋」：從最上面往下找到那一列
@@ -1912,8 +1986,8 @@
       const f = c.id ? { id: c.id } : H.findItem(c.name, 0.5, c.desc);
       return { name: c.name, id: f ? f.id : undefined, price: c.price, canBuy: !c.cant && (inv.coins == null || c.price <= inv.coins), card: c };
     });
-    const ranked = H.rank(inv, list, { build: S.build, attrs: charAttrs(), learn: learnFn() });
-    const plan = H.plan(inv, list, { min: 3, build: S.build, attrs: charAttrs(), learn: learnFn() });
+    const ranked = H.rank(inv, list, { build: S.build, playstyle: S.playstyle, attrs: charAttrs(), learn: learnFn() });
+    const plan = H.plan(inv, list, { min: 3, build: S.build, playstyle: S.playstyle, attrs: charAttrs(), learn: learnFn() });
     return Object.assign({}, sh, { ranked, plan, invKnown: !!known, inv });
   }
 
@@ -2006,6 +2080,7 @@
     if (checkDanger()) return;
     if (checkNeeds()) return;
     if (checkCraft()) return;
+    if (S.autoPlay && levelUpPending && statSpentLv !== lvSeen && lastRes && lastRes.kind === 'choice' && !busy) { statSpentLv = lvSeen; spendStatPoint(false).then(() => analyzeNow(true)); return; }
     const headText = lastRaw && Array.isArray(lastRaw.header) ? lastRaw.header.map(l => l.text).join(' ') : '';
     // 在遊戲裡：看得到選項／投票／戰鬥／繼續（大廳、商店、結算畫面不算）；標題的「Level N」只是輔助
     const playKinds = ['choice', 'vote', 'combat', 'continue'];
@@ -2672,7 +2747,7 @@
     return h;
   }
   function runsText() {
-    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成', seen: '實戰', break: '武器壞了' };
+    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成', seen: '實戰', break: '武器壞了', stat: '加點' };
     return runs.map(r => runLine(r) + '\n' + r.ev.map(e => `  ${fmtT(e.t)} ${KN[e.k] || e.k}：${e.s}`).join('\n') + (r.result ? '\n  結算：' + r.result : '')).join('\n\n');
   }
 
@@ -2696,6 +2771,8 @@
   $('mHint').onclick = () => setMode('hint');
   $('mAuto').onclick = () => setMode('auto');
   $('readSheet').onclick = () => readSheetNow(true);
+  $('spendStat').onclick = () => spendStatPoint(true);
+  $('playstyle').onchange = () => { $('playstyleTxt').textContent = STYLE_TXT[$('playstyle').value]; };
   $('syncBtn').onclick = () => { setSync(false); readSheetNow(true); };
   $('readInv').onclick = async () => { const inv = await readInvNow('讀取背包'); $('invTxt').textContent = inv ? invText(S.inv) : '讀不到'; analyzeNow(true); };
   $('min').onclick = () => { S.collapsed = !S.collapsed; save(); applyLayout(); };
@@ -2725,6 +2802,7 @@
     S.compact = $('compactOn').checked;
     S.autoLoop = $('autoLoop').checked;
     S.build = $('build').value || 'solo';
+    S.playstyle = ['flee', 'fight'].includes($('playstyle').value) ? $('playstyle').value : 'balance';
     const eng = ['paddle', 'paddle-cpu'].includes($('ocrEngine').value) ? $('ocrEngine').value : 'tesseract';
     // 只有真的換引擎才切（PaddleOCR 失敗退回後，改別的設定不會一直重載；想重試就切回舊版再切新版）
     if (eng !== S.ocrEngine) { S.ocrEngine = eng; engineWarned = false; globalThis.HulinOcr.setEngine(S.ocrEngine); }
@@ -2818,7 +2896,7 @@
   }
 
   // 除錯用（content script 在獨立環境，網頁本身看不到）
-  globalThis.__hulinDebug = { startObs, checkObs, seen: () => SEEN, obs: () => obs, readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
+  globalThis.__hulinDebug = { statLog: () => statLog, startObs, checkObs, seen: () => SEEN, obs: () => obs, readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
 
   // 玩家 wiki 的樓層資料（data/wiki.json）：樓層筆記、出口表；出口也加進路線速查的樓層圖
   // wiki 的怪物（抗性弱點、出沒樓層、掉落物）併進戰鬥建議用的怪物清單
