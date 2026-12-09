@@ -165,6 +165,30 @@
         }
         if (adj) { o.score += adj; o.hits.push({ score: adj, note, src: '模式', mode: true }); }
       }
+      // ⑥ 餓了／渴了（每種模式都算）：會吃到喝到、拿到食物和水的選項加分，會更餓更渴的扣分；越低加越多
+      {
+        const vt = settings.vitals || {}, succ = String(g.success || ''), fail = String(g.failure || '');
+        const urg = v => (v == null ? 0 : v <= 0.15 ? 3 : v <= 0.3 ? 2 : v <= 0.5 ? 1 : 0);
+        const uf = urg(vt.food), uw = urg(vt.water), pc = v => Math.round(100 * v) + '%';
+        if (uf || uw) {
+          const num = (t, k, sign) => { let n = 0; for (const m of t.matchAll(new RegExp(k + '\\s*' + (sign > 0 ? '[+＋]' : '[-－]') + '\\s*(\\d+)', 'g'))) n += Number(m[1]); return n; };
+          const FOOD = /(得|拿到|撿到|獲得)[^；，。]{0,4}(罐頭|麵包|餅乾|能量棒|巧克力|食物|零食|泡麵|乾糧|肉|水果|蘋果|糖)/;
+          const WATER = /(得|拿到|撿到|獲得)[^；，。]{0,4}(瓶裝水|礦泉水|水壺|飲料|果汁|杏仁水|能量飲料|水)/;
+          let adj = 0; const why = [];
+          if (uf) {
+            const up = Math.min(3, num(succ, '飢餓', 1)) + (FOOD.test(succ) ? 1.5 : 0), dn = Math.min(3, num(succ, '飢餓', -1));
+            if (up) { adj += 0.45 * uf * up; why.push(`🍞 飢餓約 ${pc(vt.food)}，吃得到東西`); }
+            if (dn) { adj -= 0.4 * uf * dn; why.push(`🍞 飢餓約 ${pc(vt.food)}，會更餓`); }
+          }
+          if (uw) {
+            const up = Math.min(3, num(succ, '口渴', 1)) + (WATER.test(succ) ? 1.5 : 0), dn = Math.min(3, num(succ, '口渴', -1));
+            if (up) { adj += 0.45 * uw * up; why.push(`💧 口渴約 ${pc(vt.water)}，喝得到水`); }
+            if (dn) { adj -= 0.4 * uw * dn; why.push(`💧 口渴約 ${pc(vt.water)}，會更渴`); }
+          }
+          if (o.pkind === '商店') { adj += 0.4 * Math.max(uf, uw); why.push('又餓又渴時商店可以買吃喝的'); }
+          if (adj) { o.score += adj; o.hits.push({ score: Math.round(adj * 10) / 10, note: why.join('；'), src: '需求' }); }
+        }
+      }
       // ④ 實戰紀錄（lib/seen.js）：這個選項以前實際發生過跟攻略不一樣的事
       if (Sn && settings.seen) {
         const rec = Sn.lookup(settings.seen, res.guide && res.guide.level ? res.guide.level.id : '', o.title);

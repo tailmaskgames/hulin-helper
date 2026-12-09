@@ -30,7 +30,7 @@
     dangerPause: true, dangerHp: 30, dangerSan: 25, stuckSec: 180, notify: true, barGeom: null,
     // 自動用道具：全自動時 HP／理智／飢餓／口渴低於 N% 就開背包吃、喝、用（一般選項畫面才做，戰鬥中不做）
     autoUse: true, useHp: 50, useSan: 50, useFood: 30, useWater: 30, bought: {},
-    avoidDecimal: true, badLevels: ['管道夢境', '恐怖旅館'], autoCraft: true,
+    avoidDecimal: true, badLevels: ['管道夢境', '恐怖旅館'], autoCraft: true, autoQte: true,
     compact: true,   // 精簡模式：一行一項＋圖示、色條，理由點開才看
     build: 'solo',   // 流派：solo 單人求生／support 多人輔助／combat 戰鬥（影響購買優先度與升級配點建議）
     // 頁籤、路線速查（目標房間、手動指定的出發層、開背包時的懸浮窗）、習慣學習
@@ -390,6 +390,7 @@
       <details class="grp"><summary>全自動</summary><div class="gb">
         <label class="ck"><input type="checkbox" id="autoBuy"><span>商店自動購買</span></label>
         <label class="ck"><input type="checkbox" id="autoCraft"><span>自動合成划算的配方</span></label>
+        <label class="ck"><input type="checkbox" id="autoQte"><span>遇到 QTE 自動按（提示模式也會按）</span></label>
         <label class="ck"><input type="checkbox" id="autoLoop"><span>結束後自動開下一局</span></label>
         <label class="ck"><input type="checkbox" id="dangerPause"><span>危險時暫停，切回提示</span></label>
         <div class="hint sub">體力 ≤ <input type="number" id="dangerHp" min="0" max="90">%　理智 ≤ <input type="number" id="dangerSan" min="0" max="90">%　畫面 <input type="number" id="stuckSec" min="30" max="1800" step="30"> 秒沒變</div>
@@ -1149,6 +1150,7 @@
     $('notifyOn').checked = S.notify !== false;
     $('autoUse').checked = S.autoUse !== false;
     $('autoCraft').checked = S.autoCraft !== false;
+    $('autoQte').checked = S.autoQte !== false;
     for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) $(k).value = S[k];
     $('runsTxt').textContent = runs.length ? `${runs.length} 局` : '還沒有紀錄';
   }
@@ -1272,6 +1274,66 @@
       cv.dispatchEvent(new WheelEvent('wheel', { ...o, deltaY: ticks > 0 ? 120 : -120, deltaMode: 0 }));
       await sleep(35);
     }
+  }
+
+  // ---------- QTE：畫面上一排 WASD／方向鍵，限時從左到右按 ----------
+  // QTE 的畫面還沒實際看過：用文字辨識找「整行只有 WASD 和箭頭」的那一行（同一高度的幾個格子合成一行），照左到右的順序送出按鍵。
+  // 箭頭要用 PaddleOCR 才讀得出來（Tesseract 的字庫沒有箭頭）。
+  const QTE_KEY = { W: ['w', 'KeyW', 87], A: ['a', 'KeyA', 65], S: ['s', 'KeyS', 83], D: ['d', 'KeyD', 68],
+    '↑': ['ArrowUp', 'ArrowUp', 38], '↓': ['ArrowDown', 'ArrowDown', 40], '←': ['ArrowLeft', 'ArrowLeft', 37], '→': ['ArrowRight', 'ArrowRight', 39] };
+  const QTE_ARROW = { '↑': '↑', '⬆': '↑', '▲': '↑', '∧': '↑', '↓': '↓', '⬇': '↓', '▼': '↓', '∨': '↓', '←': '←', '⬅': '←', '◀': '←', '<': '←', '→': '→', '➡': '→', '▶': '→', '>': '→' };
+  const QTE_HINT = /QTE|快按|快點按|按下|依序|連打|連按|快速反應|來不及|快躲|閃避！|倒數/i;
+  let qteLog = [], qteSig = '', qteAt = 0, qteScanAt = 0, peekSkips = 0;
+  function qteSeq(text) {
+    const t = String(text || '').replace(/[\s,，、|·.。:：\[\]【】()（）「」]/g, '');
+    if (t.length < 2 || t.length > 12) return null;
+    const out = [];
+    for (const ch of t) {
+      const u = ch.toUpperCase();
+      if ('WASD'.includes(u)) out.push(u);
+      else if (QTE_ARROW[ch]) out.push(QTE_ARROW[ch]);
+      else return null;
+    }
+    return out;
+  }
+  // 同一高度的格子（一格一個字，OCR 可能拆成好幾行）合起來，左到右
+  function qteFind(lines) {
+    const ls = (lines || []).filter(l => l && l.text && String(l.text).trim());
+    const rows = [];
+    for (const l of ls.slice().sort((a, b) => a.y - b.y)) {
+      const h = Math.max(10, (l.yb || l.y + 10) - (l.yt || l.y - 10));
+      const r = rows.find(r => Math.abs(r.y - l.y) < h * 0.6);
+      if (r) r.ls.push(l); else rows.push({ y: l.y, ls: [l] });
+    }
+    for (const r of rows) {
+      const parts = r.ls.sort((a, b) => (a.xl != null ? a.xl : a.x) - (b.xl != null ? b.xl : b.x));
+      const seq = qteSeq(parts.map(l => l.text).join(''));
+      if (seq) return { seq, text: parts.map(l => l.text).join(' ') };
+    }
+    return null;
+  }
+  async function qteScan(bmp, lay) {
+    qteScanAt = Date.now();
+    const ls = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.05, x1: 0.95, y0: 0.08, y1: 0.92 }, { base: chrome.runtime.getURL(''), maxLines: 30 });
+    const f = qteFind(ls);
+    if (!f) { qteLog.push('沒找到按鍵：' + ls.map(l => l.text).join('｜').slice(0, 240)); if (qteLog.length > 20) qteLog.shift(); }
+    return f;
+  }
+  async function qteFire(f, src) {
+    const sig = f.seq.join('');
+    if (sig === qteSig && Date.now() - qteAt < 4000) return false;   // 同一組剛按過
+    qteSig = sig; qteAt = Date.now();
+    for (const k of f.seq) {
+      const [key, code, kc] = QTE_KEY[k];
+      await gameKey(key, code, kc);
+      await sleep(110);
+    }
+    qteLog.push(`${new Date().toLocaleTimeString('zh-TW', { hour12: false })} ${src}：按了 ${f.seq.join(' ')}（讀到「${f.text}」）`);
+    if (qteLog.length > 20) qteLog.shift();
+    logEvent('qte', f.seq.join(' '));
+    showPlay(`⌨ QTE：按了 ${f.seq.join(' ')}`);
+    setTimeout(() => { if (/^⌨ QTE/.test(playMsg)) showPlay(''); }, 5000);
+    return true;
   }
 
   // 截一張目前畫面 → ImageBitmap（失敗時顯示原因並回傳 null）
@@ -2176,10 +2238,11 @@
       return;
     }
     // 劇情裡撿到裝備（「得到「…」」）而且比身上的好、或那個欄位空著：開背包換上
-    { const H = globalThis.HulinShop, gm = [...storyNow.matchAll(/得到\s*[「『]([^」』]{1,12})[」』]/g)].pop();
+    { const H = globalThis.HulinShop, gm = [...storyNow.matchAll(/(?:得到|獲得|撿到|拿到)了?\s*[「『]([^」』]{1,12})[」』]/g)].pop();
       if (S.autoPlay && S.autoBuy !== false && gm && gm[0] !== gotSig && H && H.ready && S.inv) {
         gotSig = gm[0];
         const f = H.findItem(gm[1], 0.6), x = f && H.item(f.id);
+        if (f) { S.inv.bag = S.inv.bag || {}; S.inv.bag[f.id] = (S.inv.bag[f.id] || 0) + 1; if (S.inv.used != null) S.inv.used++; save(); }
         if (x && x.slot >= 3 && (emptySlotFor(S.inv, x) || H.upgradeSlot(S.inv, f.id))) equipPending = true;
       } }
     // 剛買了裝備：離開商店、回到一般選項時開背包，把它穿到空著的欄位
@@ -2243,14 +2306,22 @@
         const q = await captureBitmap(hide, 'jpeg');
         if (!q) return;
         let pk;
-        try { pk = await globalThis.HulinOcr.process(q, layout(), { key: 'tab', peek: true }); } finally { q.close(); }
+        let qf = null;
+        try {
+          pk = await globalThis.HulinOcr.process(q, layout(), { key: 'tab', peek: true });
+          peekSkips = pk.skipped ? peekSkips + 1 : 0;
+          // 遊戲中畫面一直在動 2～8 次（QTE 的倒數條會讓畫面一直變）：每 2 秒最多在這張圖上找一次按鍵
+          if (pk.skipped && S.autoQte !== false && peekSkips >= 2 && peekSkips <= 8 && Date.now() - qteScanAt > 2000 && lastRes && lastRes.kind !== 'shop' && !gearOpen)
+            qf = await qteScan(q, layout());
+        } finally { q.close(); }
+        if (qf) { await qteFire(qf, '畫面在動'); return; }
         if (pk.skipped) { if (force) setStatus('畫面還在變，等一下再試'); return; }
         peekThumb = pk.thumb;
         procForce = true;
       }
       bmp = await captureBitmap(hide);
       if (!bmp) return;
-      let resp, shopRead = null, loadTick = 0, sheetSeen = false, craftRead = null;
+      let resp, shopRead = null, loadTick = 0, sheetSeen = false, craftRead = null, qteHit = null;
       try {
         const lay = layout();
         // 模型還沒載好（第一次用、或剛換引擎）：狀態列顯示在載哪個、等了幾秒，不然看起來像當掉
@@ -2265,6 +2336,10 @@
         if (hide && !resp.skipped) { quickDirty = false; quickMoving = 0; }
         // 商店（販賣機、收費亭…）：另外讀商品卡片
         const mt = resp.skipped ? '' : resp.main.map(l => l.text).join(' ');
+        if (!resp.skipped && S.autoQte !== false) {
+          qteHit = qteFind(resp.main) || qteFind(resp.header);
+          if (!qteHit && QTE_HINT.test(mt + ' ' + (resp.header || []).map(l => l.text).join(' ')) && Date.now() - qteScanAt > 1500) qteHit = await qteScan(bmp, lay);
+        }
         if (/買好了|繼續探索|硬[幣弊]/.test(mt)) shopRead = await readShop(bmp, lay);
         // 合成畫面（清單每一列右邊都有「放上去」）：讀清單，分析頁改列出做得出來的組合
         // （後面的字會透出一些物品清單：看到「消耗品／道具／放上去」再去確認左上角的「合成」或右上的「工作台」）
@@ -2307,6 +2382,7 @@
       if (ei.want === 'paddle' && ei.error && !engineWarned) { engineWarned = true; showPlay('⚠ PaddleOCR 不能用，改用 Tesseract：' + ei.error); }
       else if (ei.want === 'paddle' && ei.wantGpu && ei.gpuError && !engineWarned) { engineWarned = true; showPlay('⚠ PaddleOCR 用不了顯示卡，改用 CPU（較慢）：' + ei.gpuError); }
       if (resp.skipped) { if (force) setStatus('畫面還在變，等一下再試'); return; }
+      if (qteHit && await qteFire(qteHit, '分析')) return;
       lastRaw = resp;
       updateName(Adv.detectName(resp.party));
       checkLevel(resp.party);
@@ -2419,7 +2495,9 @@
     const ns = needList();
     if (!ns.length || needN < 2 || Date.now() - useAt < 90000) return false;
     const has = hasItemFor(ns.map(x => x[0]));
-    if (has === false) return false;
+    // 記得沒有能用的：但紀錄超過 4 分鐘（中間可能撿到東西）、或很急（20% 以下）時，3 分鐘最多再開一次背包確認
+    const urgent = ns.some(([k]) => { const v = vitals && vitals[{ heal: 'hp', calm: 'san', food: 'food', water: 'water' }[k]]; return v != null && v <= 0.2; });
+    if (has === false && !((Date.now() - (S.invAt || 0) > 240000 || urgent) && Date.now() - useAt > 180000)) return false;
     if (has === null && useFails >= 3 && Date.now() - useAt < 300000) return false;   // 連續讀不到背包 3 次：改成 5 分鐘試一次
     needN = 0;
     useItemsNow(ns.map(x => x[0]), ns.map(x => x[1]).join('、')).then(() => analyzeNow(true));
@@ -2817,7 +2895,7 @@
     return h;
   }
   function runsText() {
-    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成', seen: '實戰', break: '武器壞了', stat: '加點' };
+    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成', seen: '實戰', break: '武器壞了', stat: '加點', qte: 'QTE' };
     return runs.map(r => runLine(r) + '\n' + r.ev.map(e => `  ${fmtT(e.t)} ${KN[e.k] || e.k}：${e.s}`).join('\n') + (r.result ? '\n  結算：' + r.result : '')).join('\n\n');
   }
 
@@ -2884,6 +2962,7 @@
     S.notify = $('notifyOn').checked;
     S.autoUse = $('autoUse').checked;
     S.autoCraft = $('autoCraft').checked;
+    S.autoQte = $('autoQte').checked;
     for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) S[k] = Math.max(0, Math.min(95, Number($(k).value) || 0));
     save(); setOpen = false; applyLayout();
     if (lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
@@ -2966,7 +3045,7 @@
   }
 
   // 除錯用（content script 在獨立環境，網頁本身看不到）
-  globalThis.__hulinDebug = { statLog: () => statLog, startObs, checkObs, seen: () => SEEN, obs: () => obs, readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
+  globalThis.__hulinDebug = { qteLog: () => qteLog, statLog: () => statLog, startObs, checkObs, seen: () => SEEN, obs: () => obs, readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
 
   // 玩家 wiki 的樓層資料（data/wiki.json）：樓層筆記、出口表；出口也加進路線速查的樓層圖
   // wiki 的怪物（抗性弱點、出沒樓層、掉落物）併進戰鬥建議用的怪物清單
