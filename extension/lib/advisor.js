@@ -115,6 +115,8 @@
     return 'choice';
   }
 
+  // 投票列的特殊門檻：「★魅力 4+」「★智力 1 以下」（★ 常被讀成 * 或 ☆，或整個漏掉）
+  const VOTE_REQ = /^[★☆*＊]?\s*(力量|敏捷|體質|感知|智力|魅力)\s*\d+\s*([+＋]|以上|以下)/;
   const isCheckLine = l => /d\s*2\s*0/i.test(l) || /^★\s*[㐀-鿿]{2}\s*\d+\s*(以下|以上)/.test(l) ||
     /^[㐀-鿿]{2}\s*(檢定\s*)?(難度|\d)/.test(l) && !!findStat(l.slice(0, 3));
 
@@ -148,13 +150,22 @@
 
     const options = [];
     if (kind === 'vote') {
-      // 每一個「擲 d20+N」列是一位玩家，名字在它上一行（看不清楚就用編號）
+      // 每一位玩家＝名字一行＋下面一行說明：一般檢定是「擲 d20+N 對上難度 M」，
+      // 特殊選項是「★魅力 4+」這種門檻（只列出符合的人，不用擲）。名字看不清楚就用編號
+      const voteLine = l => /d\s*2\s*0/i.test(l) || VOTE_REQ.test(l);
       optLines.forEach((l, i) => {
-        if (!/d\s*2\s*0/i.test(l)) return;
-        const prev = i > 0 && !/d\s*2\s*0/i.test(optLines[i - 1]) ? optLines[i - 1] : '';
+        if (!voteLine(l)) return;
+        const prev = i > 0 && !voteLine(optLines[i - 1]) ? optLines[i - 1] : '';
         const at = prev ? optObjs[i - 1] : optObjs[i];
         options.push({ title: prev || `玩家 ${options.length + 1}`, detail: l, x: at.x, y: at.y, xl: at.xl, xr: at.xr, yt: at.yt, yb: at.yb });
       });
+      // 都認不出說明列：大字的每一行當一位玩家，緊接在下面的小字當說明
+      if (!options.length) for (const o of optObjs) {
+        const last = options[options.length - 1];
+        if (isSmall(o) && last && !last.detail) { last.detail = o.t; continue; }
+        if (/跟隨多數|按右鍵|取消/.test(o.t)) continue;
+        options.push({ title: o.t, detail: '', x: o.x, y: o.y, xl: o.xl, xr: o.xr, yt: o.yt, yb: o.yb });
+      }
     } else {
       // 小字列／「屬性 難度 13」「★智力 1 以下」這類說明列併到上一個選項；上一個已經有說明就另起一個
       for (const o of optObjs) {
@@ -185,9 +196,9 @@
       const mod = m[1] ? Number(m[1].replace(/\s/g, '')) : 0;
       return { stat: findStat(text), mod, dc: Number(m[2]), source: '畫面', ...chance(mod, Number(m[2])) };
     }
-    // 2) 需求：★智力 1 以下
-    if ((m = text.match(/★\s*([㐀-鿿]{2})\s*(\d+)\s*(以下|以上)/))) {
-      return { stat: findStat(m[1]) || m[1], req: `${m[2]} ${m[3]}`, special: true };
+    // 2) 需求：★智力 1 以下、★魅力 4+（投票列只列出符合門檻的人，所以一定成功）
+    if ((m = text.match(/[★☆*＊]?\s*(力量|敏捷|體質|感知|智力|魅力)\s*(\d+)\s*([+＋]|以下|以上)/)) && (/[★☆*＊]/.test(text) || /[+＋]/.test(m[3]))) {
+      return { stat: findStat(m[1]) || m[1], req: `${m[2]}${/[+＋]/.test(m[3]) ? ' 以上' : ' ' + m[3]}`, special: true, p: 1 };
     }
     // 3) 屬性（檢定）難度 N（，你的加成 +K）
     if ((m = text.match(/難度\s*(\d+)/))) {
@@ -381,9 +392,11 @@
       scr.options.forEach((o, i) => {
         const chk = parseCheck(o.title + ' ' + o.detail, st2);
         if ((sameName(o.title, settings.charName) || /（你）/.test(o.title)) && chk && chk.stat && chk.mod != null) res.learned[chk.stat] = chk.mod;
-        res.options.push({ title: o.title, detail: o.detail, check: chk, hits: [], score: chk && chk.p != null ? chk.p : 0 });
+        // 自己符合門檻時稍微優先投自己（其他人可能已經投了，同分時照順序投第一個）
+        const me = sameName(o.title, settings.charName) || /（你）/.test(o.title);
+        res.options.push({ title: o.title, detail: o.detail, check: chk, hits: [], score: (chk && chk.p != null ? chk.p : 0) + (me && chk && chk.special ? 0.01 : 0) });
       });
-      res.summary = '投給成功率最高的人';
+      res.summary = scr.options.length ? '投給成功率最高的人' : '投票畫面：讀不到玩家列';
     } else if (scr.kind === 'combat') {
       res.combat = analyzeCombat(scr, storyText, st2);
       const kinds = classifyCombat(scr.options, st2);
