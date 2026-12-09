@@ -101,6 +101,15 @@
     });
     return { levels: Object.keys(LV).length, edges: Object.values(OUT).reduce((a, l) => a + l.length, 0), common: COMMON.length };
   }
+  // 先算好的樓層圖（tools/split_guide.js 產生 data/guide/routes.json.gz）：省記憶體模式用這個，不用載整份攻略
+  function dump() { return { lv: LV, edges: [].concat(...Object.values(OUT)), common: COMMON }; }
+  function loadDump(d, guide) {
+    DB = { lite: true }; G = guide || root.HulinGuide || null;
+    LV = d.lv || {}; BY_LABEL = {}; OUT = {}; IN = {}; COMMON = d.common || []; BY_NUM = {}; wikiAdded = false;
+    for (const v of Object.values(LV)) BY_LABEL[norm(v.label)] = v.id;
+    for (const e of d.edges || []) { (OUT[e.from] || (OUT[e.from] = [])).push(e); (IN[e.to] || (IN[e.to] = [])).push(e); }
+    return { levels: Object.keys(LV).length, edges: (d.edges || []).length, common: COMMON.length };
+  }
   // 把玩家 wiki 的出口表（lib/wiki.js 的 edges()）加進樓層圖：攻略沒有的層會多一個節點
   // names：{ 層號: 名稱 }。回傳加了幾條
   let wikiAdded = false;
@@ -252,7 +261,7 @@
     return { how, bits, sign: e.sign || '' };
   }
 
-  const api = { load, addWiki, route, entrances, exitsOf, findLevels, nextHops, describe, parseDests, idOf, isAvoided, level: id => LV[id] || null, get ready() { return !!DB; } };
+  const api = { load, dump, loadDump, addWiki, route, entrances, exitsOf, findLevels, nextHops, describe, parseDests, idOf, isAvoided, level: id => LV[id] || null, get ready() { return !!DB; } };
   root.HulinRoute = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -6,7 +6,35 @@
   const Pre = root.HulinPre;
   let poolP = null;
 
+  // ---------- 省記憶體模式 ----------
+  // 記憶體小的電腦（Chrome 回報 4 GB 以下）、使用者在設定裡勾了、或辨識時真的遇到記憶體不夠：
+  // 只開 1 個辨識 worker，截圖也縮小一點再處理
+  let lowMemForced = false, oomHit = false, oomMsg = '';
+  const devMem = () => (root.navigator && navigator.deviceMemory) || 0;
+  const lowMem = () => lowMemForced || oomHit || (devMem() > 0 && devMem() <= 4);
+  function setLowMem(on) {
+    const before = lowMem();
+    lowMemForced = !!on;
+    if (lowMem() !== before) { dropTess(); dropPaddle(); }   // 下次用的時候照新的數量重開
+  }
+  // 錯誤是不是「記憶體不夠」：wasm 的 OOM／Aborted、陣列配置失敗、worker 被瀏覽器砍掉
+  const isOom = e => /memory|allocation|OOM|Aborted\(|out of bounds|Array buffer|worker.*(terminated|crash)|無法執行/i.test(String((e && (e.message || e.name)) || e));
+  function noteOom(e, where) {
+    if (oomHit) return false;
+    oomHit = true;
+    oomMsg = String((e && e.message) || e).slice(0, 80);
+    console.warn(`[後室小幫手] ${where}時記憶體不夠，改用省記憶體模式：`, e);
+    dropTess(); dropPaddle();
+    return true;
+  }
+  function dropTess() {
+    const p = poolP;
+    poolP = null; tessLoaded = false;
+    if (p) p.then(pool => pool.forEach(w => { try { w.terminate(); } catch (e) {} }), () => {});
+  }
+
   function poolSize() {
+    if (lowMem()) return 1;
     const hc = (root.navigator && navigator.hardwareConcurrency) || 4;
     return hc >= 12 ? 4 : hc >= 8 ? 3 : 2;
   }
@@ -29,7 +57,8 @@
           return w;
         };
         const first = await make(); // 先建一個，確定能用再建其他的
-        const rest = await Promise.all(Array.from({ length: poolSize() - 1 }, make));
+        // 其他的建不起來（記憶體不夠）就只用建好的，不要整個放棄
+        const rest = (await Promise.allSettled(Array.from({ length: poolSize() - 1 }, make))).filter(r => r.status === 'fulfilled').map(r => r.value);
         tessLoaded = true;
         return [first, ...rest];
       })().catch(e => { poolP = null; throw e; });
@@ -61,7 +90,8 @@
   // loaded：目前要用的引擎模型載好了沒（還沒的話第一次辨識要等載入）
   function engineInfo() {
     const a = activeEngine();
-    return { engine: a, want: engine, error: paddleErr, loaded: a === 'paddle' ? paddleLoaded : tessLoaded, gpu: a === 'paddle' && paddleGpu, wantGpu, gpuError: gpuErr };
+    return { engine: a, want: engine, error: paddleErr, loaded: a === 'paddle' ? paddleLoaded : tessLoaded, gpu: a === 'paddle' && paddleGpu, wantGpu, gpuError: gpuErr,
+      lowMem: lowMem(), lowMemWhy: lowMemForced ? '設定' : oomHit ? '記憶體不夠：' + oomMsg : lowMem() ? `電腦記憶體 ${devMem()} GB` : '' };
   }
   // 關掉所有 PaddleOCR worker（還在等的辨識會直接失敗），下次要用再重新載入
   function dropPaddle() {
@@ -114,10 +144,12 @@
           try { first = await make(true); }
           catch (e) { gpuErr = String((e && e.message) || e); gpu = false; console.warn('[後室小幫手] PaddleOCR 顯示卡版無法使用，改用 CPU：', e); }
         }
+        // 省記憶體模式：PaddleOCR CPU 版一個 worker 就要好幾百 MB，不開；顯示卡不能用就改用 Tesseract
+        if (!first && lowMem()) throw new Error(wantGpu ? `省記憶體模式只用顯示卡版 PaddleOCR（${gpuErr || '顯示卡不能用'}）` : '省記憶體模式不跑 PaddleOCR CPU 版');
         if (!first) first = await make(false); // 先建一個，確定能用再建其他的
         // 顯示卡版一個 worker 就夠（顯示卡本來就是一件一件排隊做）；CPU 版依核心數多開幾個
         const hc = (root.navigator && navigator.hardwareConcurrency) || 4;
-        const n = gpu ? 1 : hc >= 12 ? 3 : hc >= 8 ? 2 : 1;
+        const n = gpu || lowMem() ? 1 : hc >= 12 ? 3 : hc >= 8 ? 2 : 1;
         // 第二個建不起來（例如記憶體不夠）就只用第一個，不要整個放棄
         const rest = (await Promise.allSettled(Array.from({ length: n - 1 }, () => make(false)))).filter(r => r.status === 'fulfilled').map(r => r.value);
         if (paddleP === me) { paddleLoaded = true; paddleGpu = gpu; }
@@ -131,9 +163,14 @@
   async function ready(opts) {
     if (activeEngine() === 'paddle') {
       try { return await getPaddle(opts.base || ''); }
-      catch (e) { paddleFailed(e, '無法載入'); }
+      catch (e) {
+        // 載入時記憶體不夠：省記憶體模式（1 個 worker）再試一次
+        if (isOom(e) && noteOom(e, 'PaddleOCR 載入')) { try { return await getPaddle(opts.base || ''); } catch (e2) { paddleFailed(e2, '無法載入'); } }
+        else paddleFailed(e, '無法載入');
+      }
     }
-    return getPool(opts.base || '', opts);
+    try { return await getPool(opts.base || '', opts); }
+    catch (e) { if (isOom(e) && noteOom(e, 'Tesseract 載入')) return getPool(opts.base || '', opts); throw e; }
   }
 
   // 依目前引擎辨識一批行，回傳用了幾個 worker
@@ -165,13 +202,21 @@
           // 顯示卡版出錯（例如顯示卡被重置）：下次改用 CPU 版的 PaddleOCR，不用整個退回 Tesseract
           // 這一批先給 Tesseract 讀，但不寫進快取（下一次就會用 PaddleOCR CPU 版重讀）
           if (paddleGpu) { gpuErr = String((e && e.message) || e); noCache = true; console.warn('[後室小幫手] PaddleOCR 顯示卡版辨識失敗，改用 CPU：', e); dropPaddle(); }
+          // 記憶體不夠：先改成省記憶體模式（1 個 worker）再試 PaddleOCR，還是不行才退回 Tesseract
+          else if (isOom(e) && noteOom(e, 'PaddleOCR 辨識')) noCache = true;
           else paddleFailed(e, '辨識失敗');
         }
       }
     }
     const g = gen;
-    const pool = await getPool(opts.base || '', opts);
-    await recognizeAll(pool, jobs);
+    let pool = await getPool(opts.base || '', opts);
+    try { await recognizeAll(pool, jobs); }
+    catch (e) {
+      // 記憶體不夠：關掉多的 worker、改成 1 個，整批再試一次
+      if (!isOom(e) || !noteOom(e, 'Tesseract 辨識')) throw e;
+      pool = await getPool(opts.base || '', opts);
+      await recognizeAll(pool, jobs);
+    }
     for (const j of jobs) j.gen = noCache ? -1 : g;
     return pool.length;
   }
@@ -518,5 +563,5 @@
     };
   }
 
-  root.HulinOcr = { process, ocrRegion, ocrBlock, readSheet, findSheetRegion, findBoxColumns, getPool, setEngine, engineInfo, resetCache };
+  root.HulinOcr = { process, ocrRegion, ocrBlock, readSheet, findSheetRegion, findBoxColumns, getPool, setEngine, engineInfo, resetCache, setLowMem, lowMem, isOom, noteOom };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

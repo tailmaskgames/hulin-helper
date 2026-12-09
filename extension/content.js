@@ -35,6 +35,7 @@
     build: 'solo',   // 流派：solo 單人求生／support 多人輔助／combat 戰鬥（影響購買優先度與升級配點建議）
     // 頁籤、路線速查（目標房間、手動指定的出發層、開背包時的懸浮窗）、習慣學習
     tab: 'main', routeTarget: '', routeQuest: '', routeFrom: '', routeFloat: true, floatPos: null, learnOn: true,
+    lowMem: false,   // 省記憶體模式：只開 1 個辨識 worker、截圖縮小（記憶體小的電腦會自動開）
     ocrEngine: 'tesseract',   // 文字辨識：tesseract（舊版）／paddle（PaddleOCR，比較準；能用顯示卡就用）／paddle-cpu（PaddleOCR 只用 CPU）
   };
   let S = JSON.parse(JSON.stringify(DEFAULTS));
@@ -131,6 +132,7 @@
     if (!['off', 'hint', 'auto'].includes(S.mode)) S.mode = S.autoPlay ? 'auto' : S.auto ? 'hint' : 'off';
     applyModeFlags();
     globalThis.HulinOcr.setEngine(S.ocrEngine);
+    globalThis.HulinOcr.setLowMem(S.lowMem);
     try { const r = await chrome.storage.local.get('hulinRuns'); runs = Array.isArray(r.hulinRuns) ? r.hulinRuns : []; } catch (e) { runs = []; }
     try { const r = await chrome.storage.local.get('hulinLearn'); LM = Learn() ? Learn().fix(r.hulinLearn) : null; } catch (e) { LM = Learn() ? Learn().create() : null; }
     try { const r = await chrome.storage.local.get('hulinSeen'); SEEN = r.hulinSeen && typeof r.hulinSeen === 'object' ? r.hulinSeen : {}; } catch (e) { SEEN = {}; }
@@ -389,6 +391,7 @@
         <label>辨識範圍上緣 <span id="topVal"></span></label>
         <input type="range" id="top" min="0.15" max="0.75" step="0.01">
         <div class="hint">讀不到選項時調小。</div>
+        <label class="ck"><input type="checkbox" id="lowMemOn"><span>省記憶體模式<div class="hint" id="lowMemTxt">辨識常失敗、或電腦記憶體小時勾這個：只開 1 個辨識 worker、截圖縮小、攻略資料只載目前這一層、PaddleOCR 只用顯示卡版。重新整理遊戲頁後完全生效。</div></span></label>
         <label class="ck"><input type="checkbox" id="raw"><span>顯示辨識原文（除錯）</span></label>
       </div></details>
       <details class="grp"><summary>自訂規則</summary><div class="gb">
@@ -1116,6 +1119,8 @@
     $('rules').value = S.customRules || '';
     $('top').value = S.mainTop; $('topVal').textContent = Math.round(S.mainTop * 100) + '%';
     $('raw').checked = !!S.showRaw;
+    $('lowMemOn').checked = !!S.lowMem;
+    { const ei = globalThis.HulinOcr.engineInfo(); if (ei.lowMem && !S.lowMem) $('lowMemTxt').textContent = `已自動開啟（${ei.lowMemWhy}）：只開 1 個辨識 worker、截圖縮小、攻略資料只載目前這一層、PaddleOCR 只用顯示卡版。`; }
     $('autoSheet').checked = !!S.autoSheet;
     $('autoBuy').checked = S.autoBuy !== false;
     $('overlayOn').checked = S.overlay !== false;
@@ -1272,6 +1277,15 @@
     finally { if (--hideHold === 0) host.style.visibility = ''; }
   }
   // format：預設 'png'（辨識文字、量顏色）；'jpeg' 只拿來看畫面有沒有變（截圖、解碼都快很多）
+  // 截圖解碼：高解析度螢幕的截圖很大（4K 一張解開約 33 MB），超過上限就在解碼時直接縮小。
+  // 省記憶體模式上限 1920 寬，平常 2880 寬（字還是夠清楚）。座標換算都是用截圖寬度÷視窗寬度，縮小不影響點的位置
+  async function decodeCapture(dataUrl) {
+    const blob = await (await fetch(dataUrl)).blob();
+    const maxW = globalThis.HulinOcr.lowMem() ? 1920 : 2880;
+    const dpr = devicePixelRatio || 1, w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
+    if (w <= maxW) return createImageBitmap(blob);
+    return createImageBitmap(blob, { resizeWidth: maxW, resizeHeight: Math.round(h * maxW / w), resizeQuality: 'high' });
+  }
   async function captureBitmap(hidePanel, format) {
     let cap;
     const msg = { type: 'capture', format: format || 'png' };
@@ -1289,7 +1303,7 @@
     }
     needGrant = false;
     if (cap.skipped) return null;
-    const bm = await createImageBitmap(await (await fetch(cap.dataUrl)).blob());
+    const bm = await decodeCapture(cap.dataUrl);
     return (hidePanel || hideHold) ? bm : maskOverlay(bm);
   }
   // 不藏面板的快速檢查：截圖後把面板蓋到的地方塗黑，只算讀取範圍的亮字縮圖（看畫面有沒有變）
@@ -2147,6 +2161,8 @@
           try { readVitals(bmp, lay, resp.party); vitalsErr = ''; } catch (e) { vitalsErr = String((e && e.message) || e); }
         }
       } catch (e) {
+        const O = globalThis.HulinOcr;
+        if (O.isOom(e) && O.noteOom(e, '截圖處理')) { setStatus('記憶體不夠，改用省記憶體模式，下一輪重試', 'err'); showPlay('⚠ 這台電腦記憶體不夠，已改用省記憶體模式（1 個辨識 worker、截圖縮小）。'); return; }
         setStatus('辨識失敗：' + String((e && e.message) || e), 'err');
         return;
       } finally { bmp.close(); }
@@ -2183,6 +2199,7 @@
       }
       // 目前在哪一層：第一次讀到（或換層了）要重算「往目標的下一步」，所以再分析一次
       const lvNow = lastRes.guide && lastRes.guide.level ? lastRes.guide.level.id : '';
+      if (lvNow) loadLevelGuide(lvNow);
       if (lvNow && lvNow !== curLevelId) { curLevelId = lvNow; if (S.routeTarget && !S.routeFrom && !craftRead) lastRes = Adv.analyze(resp.main, resp.header, advCtx()); }
       recentText.push(mainText.slice(-300)); if (recentText.length > 4) recentText.shift();
       try { checkObs(); } catch (e) { console.warn('[後室小幫手] 實戰紀錄', e); obs = null; }
@@ -2221,7 +2238,7 @@
       if (msig !== lastMainSig) { lastMainSig = msig; lastProgressAt = Date.now(); }
       trackRun(mainText);
       const t = new Date();
-      setStatus(`${t.toLocaleTimeString('zh-TW', { hour12: false })} 更新　${resp.engine === 'paddle' ? (resp.gpu ? 'PaddleOCR 顯示卡' : 'PaddleOCR CPU') : 'Tesseract'} ${(resp.ms / 1000).toFixed(1)} 秒　讀 ${resp.fresh}/${resp.lines} 行　信心 ${resp.conf}`);
+      setStatus(`${t.toLocaleTimeString('zh-TW', { hour12: false })} 更新　${resp.engine === 'paddle' ? (resp.gpu ? 'PaddleOCR 顯示卡' : 'PaddleOCR CPU') : 'Tesseract'}${globalThis.HulinOcr.lowMem() ? '（省記憶體）' : ''} ${(resp.ms / 1000).toFixed(1)} 秒　讀 ${resp.fresh}/${resp.lines} 行　信心 ${resp.conf}`);
       render();
       fresh = true; lastFreshAt = Date.now();
     } catch (e) {
@@ -2701,6 +2718,7 @@
     S.customRules = $('rules').value;
     S.mainTop = Number($('top').value);
     S.showRaw = $('raw').checked;
+    if (S.lowMem !== $('lowMemOn').checked) { S.lowMem = $('lowMemOn').checked; globalThis.HulinOcr.setLowMem(S.lowMem); }
     S.autoSheet = $('autoSheet').checked;
     S.autoBuy = $('autoBuy').checked;
     S.overlay = $('overlayOn').checked;
@@ -2761,17 +2779,39 @@
   });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') startLoop(); else stopLoop(); });
 
+  const gzJson = async file => {
+    const resp = await fetch(chrome.runtime.getURL(file));
+    if (!resp.ok) throw new Error(`讀不到 ${file}（${resp.status}）`);
+    return new Response(resp.body.pipeThrough(new DecompressionStream('gzip'))).json();
+  };
+  // 省記憶體模式：進到某一層才載那一層的事件，載完重新分析一次
+  const levelLoading = new Set();
+  async function loadLevelGuide(id) {
+    const G = globalThis.HulinGuide;
+    if (!G || !G.lite || !id || G.hasLevel(id) || levelLoading.has(id)) return;
+    levelLoading.add(id);
+    try {
+      const pairs = await gzJson('data/guide/lv/' + id.replace(/[^\w.-]/g, '_') + '.json.gz').catch(() => []);
+      G.addLevel(id, pairs);
+      if (lastRaw && !busy) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
+    } finally { levelLoading.delete(id); }
+  }
   // 本機攻略資料庫（data/guide.json.gz：11 MB 的 JSON 用 gzip 壓成 2.7 MB，載入時解壓，解析不到 1 秒）
   let guideErr = '';
   async function loadGuide() {
     const G = globalThis.HulinGuide;
     if (!G || G.ready) return;
     try {
-      const resp = await fetch(chrome.runtime.getURL('data/guide.json.gz'));
-      if (!resp.ok) throw new Error('讀不到 guide.json.gz（' + resp.status + '）');
-      const db = await new Response(resp.body.pipeThrough(new DecompressionStream('gzip'))).json();
+      if (globalThis.HulinOcr.lowMem()) {
+        // 省記憶體模式：只載各層通用的部分和先算好的路線圖（約一半記憶體），進到某一層再載那一層（loadLevelGuide）
+        G.loadLite(await gzJson('data/guide/common.json.gz'));
+        try { if (globalThis.HulinRoute) { globalThis.HulinRoute.loadDump(await gzJson('data/guide/routes.json.gz'), G); linkWikiRoutes(); } } catch (e) { console.warn('[後室小幫手] 路線圖', e); }
+        if (curLevelId) await loadLevelGuide(curLevelId);
+      } else {
+      const db = await gzJson('data/guide.json.gz');
       G.load(db);
       try { if (globalThis.HulinRoute) { globalThis.HulinRoute.load(db, G); linkWikiRoutes(); } } catch (e) { console.warn('[後室小幫手] 路線圖', e); }
+      }
       if (lastRaw) lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx());
     } catch (e) { guideErr = String((e && e.message) || e); }
     render();

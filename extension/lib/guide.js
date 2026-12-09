@@ -46,29 +46,50 @@
   // 遊戲會在選項後面加上花費「（1 硬幣）」之類
   const clean = t => String(t || '').replace(/[（(][^）)]{0,12}[）)]\s*$/, '');
 
-  function load(db) {
-    DB = db;
-    REC = [];
-    const add = (text, type, ev, oi) => {
-      const k = key(text);
-      if (k.length >= 2) REC.push({ k, type, ev, oi });
-    };
-    db.ev.forEach((e, i) => {
+  // 把一批事件（[[全域編號, 事件]…]）加進比對索引
+  function addRec(text, type, ev, oi) {
+    const k = key(text);
+    if (k.length < 2) return;
+    const i = REC.push({ k, type, ev, oi }) - 1;
+    for (const g of new Set(grams(k))) {
+      let a = GRAM.get(g);
+      if (!a) GRAM.set(g, a = []);
+      a.push(i);
+    }
+  }
+  function indexEvents(pairs) {
+    for (const [i, e] of pairs) {
+      DB.ev[i] = e;
       const [, kind, title, sign, path, opts] = e;
-      opts.forEach((o, oi) => add(o[0], 'opt', i, oi));
-      if (kind === '探索入口') add(title, 'path', i);
-      else if (path) add(path, 'path', i);
-      if (sign) for (const s of sign.split('；')) add(s, 'sign', i);
-    });
-    db.hints.forEach((h, i) => add(h[0], 'hint', i));
-    GRAM = new Map();
-    REC.forEach((r, i) => {
-      for (const g of new Set(grams(r.k))) {
-        let a = GRAM.get(g);
-        if (!a) GRAM.set(g, a = []);
-        a.push(i);
-      }
-    });
+      opts.forEach((o, oi) => addRec(o[0], 'opt', i, oi));
+      if (kind === '探索入口') addRec(title, 'path', i);
+      else if (path) addRec(path, 'path', i);
+      if (sign) for (const s of sign.split('；')) addRec(s, 'sign', i);
+    }
+  }
+  let LOADED = null;    // 省記憶體模式：已經載入的樓層（null＝整份都載了）
+  function load(db) {
+    DB = db; LOADED = null;
+    REC = []; GRAM = new Map();
+    indexEvents(db.ev.map((e, i) => [i, e]));
+    return finishLoad(db);
+  }
+  // 省記憶體模式：先只載共用的部分（各層通用事件、提示句、樓層表），進到某一層再用 addLevel 補那一層的事件
+  function loadLite(common) {
+    DB = { source: common.source, levels: common.levels, hints: common.hints, enemies: common.enemies, ev: [] };
+    LOADED = new Set(['Common']);
+    REC = []; GRAM = new Map();
+    indexEvents(common.ev);
+    return finishLoad(DB);
+  }
+  function addLevel(id, pairs) {
+    if (!DB || !LOADED || LOADED.has(id)) return 0;
+    LOADED.add(id);
+    indexEvents(pairs || []);
+    return (pairs || []).length;
+  }
+  function finishLoad(db) {
+    db.hints.forEach((h, i) => addRec(h[0], 'hint', i));
     LVNUM = {};
     for (const [gid, v] of Object.entries(db.levels)) {
       const m = String(v[0]).match(/Level\s*([0-9.]+)/i);
@@ -76,6 +97,7 @@
     }
     return { records: REC.length, events: db.ev.length };
   }
+  const evOf = i => (DB && DB.ev[i]) || null;
 
   // 找最像的幾筆（types 限定種類）
   function search(text, types, min, limit) {
@@ -177,6 +199,7 @@
     let best = null, bestS = 0;
     for (const [ev, s0] of evScore) {
       const e = DB.ev[ev];
+      if (!e) continue;
       let s = s0;
       if (lv && e[0] === lv) s += 0.6;
       else if (lv && e[0] !== 'Common' && /^level/.test(e[0])) s -= 0.3;
@@ -228,7 +251,7 @@
           // 總表（探索入口）列出的可能事件也算進「同樣的路線可能是別的事件」
           const entry = ps.find(x => isEntry(x) && x.s >= pick.s - 0.02 && DB.ev[x.r.ev][0] === DB.ev[pick.r.ev][0]);
           const names = new Set(same.map(x => baseTitle(DB.ev[x.r.ev][2])));
-          if (entry) for (const j of (DB.ev[entry.r.ev][7] || {}).ev || []) names.add(baseTitle(DB.ev[j][2]));
+          if (entry) for (const j of (DB.ev[entry.r.ev][7] || {}).ev || []) if (evOf(j)) names.add(baseTitle(DB.ev[j][2]));
           o.path = describePath(pick.r.ev, pick.s, names.size);
         }
       }
@@ -262,7 +285,7 @@
     if (e[1] === '探索入口') {
       if (x.to) return { kind: '出口', text: `出口 → ${x.to}`, short: `出口→${lvShort(x.to)}`, level: lvl, sim };
       const cats = (x.cat || []).filter(c => c !== '共用');
-      const evs = (x.ev || []).map(j => DB.ev[j][2]);
+      const evs = (x.ev || []).filter(evOf).map(j => DB.ev[j][2]);
       if ((x.cat || []).includes('共用') && !cats.length) return { kind: '共用', text: '共用路線：看不出會遇到什麼（事件、戰鬥、商店、休息都有可能）', short: '共用路線：事件／戰鬥／商店等', level: lvl, sim };
       return { kind: cats.join('／') || '共用', text: `可能遇到：${cats.join('／') || '不定'}` + (evs.length ? `（${evs.slice(0, 3).join('、')}${evs.length > 3 ? ` 等 ${evs.length} 種` : ''}）` : ''),
         short: `可能：${cats.join('／') || '不定'}` + (evs.length === 1 ? `「${baseTitle(evs[0])}」` : evs.length ? `（${evs.length} 種）` : ''), level: lvl, sim };
@@ -288,7 +311,8 @@
     const h = DB.hints[r.ev];
     const cats = h[1].map(c => c === '普通入口' ? '普通路線' : c);
     let text = `提示類型：${cats.join('／')}`;
-    if (h[2].length === 1) text += `（${DB.ev[h[2][0]][2]}）`;
+    // 省記憶體模式沒載入那個事件時，用拆檔時先記下的事件名稱（h[4]）
+    if (h[2].length === 1 && (evOf(h[2][0]) || h[4])) text += `（${evOf(h[2][0]) ? DB.ev[h[2][0]][2] : h[4]}）`;
     return { kind: cats.join('／'), text };
   }
 
@@ -345,7 +369,7 @@
     return ws ? { v: tot / ws, list } : null;
   }
 
-  const api = { load, match, search, value, destScore, brief, lvShort, guideCheck, bestOption, levelId, levelInfo, enemy, dice, key, get ready() { return !!DB; }, get source() { return DB && DB.source; } };
+  const api = { load, loadLite, addLevel, hasLevel: id => !LOADED || LOADED.has(id), get lite() { return !!LOADED; }, match, search, value, destScore, brief, lvShort, guideCheck, bestOption, levelId, levelInfo, enemy, dice, key, get ready() { return !!DB; }, get source() { return DB && DB.source; } };
   root.HulinGuide = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
