@@ -132,7 +132,28 @@
     return out;
   }
 
-  const api = { load, level, optionHints, edges, mergeEnemies, mergeAffixes, lvShort, like, briefOf, get ready() { return !!DB; }, get source() { return DB ? DB.source : ''; } };
+  // 物資多不多（手繪地圖的描述＋樓層筆記）：1＝補給層、0.5＝有一些補給、-0.3＝幾乎沒有；不知道回傳 null
+  let SUP = null;
+  function supplyOf(label) {
+    if (!DB) return null;
+    if (!SUP) {
+      SUP = {};
+      const put = (k, v) => { if (SUP[k] == null || v > SUP[k]) SUP[k] = v; };
+      for (const ev of DB.events || []) {
+        const t = ev.traits || '';
+        put(String(ev.to), /補給層|大量補給/.test(t) ? 1 : /半補給|有補給|存在補給/.test(t) ? 0.5 : /幾乎無補給|無補給|極少補給/.test(t) ? -0.3 : 0);
+      }
+      for (const [k, e] of Object.entries(DB.levels)) {
+        const t = (e.notes || []).map(n => n.t).join('；') + (e.advice || []).join('；');
+        if (/補給層|補給充足|物資豐富|大量物資|很多物資/.test(t)) put(k, 1);
+        else if (/補給|物資|撿到|搜刮/.test(t)) put(k, 0.3);
+      }
+    }
+    const m = String(label || '').match(/(?:Level\s*)?([0-9]+(?:\.[0-9]+)?|!|fun)/i);
+    const v = m ? SUP[m[1].toLowerCase()] : null;
+    return v == null ? null : v;
+  }
+  const api = { load, level, optionHints, edges, mergeEnemies, mergeAffixes, supplyOf, lvShort, like, briefOf, get ready() { return !!DB; }, get source() { return DB ? DB.source : ''; } };
   root.HulinWiki = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

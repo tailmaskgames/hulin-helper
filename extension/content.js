@@ -1519,6 +1519,7 @@
     // 自動用道具：needs＝['heal','calm','food','water'] 裡還沒解決的；用掉一樣就從頭重讀（清單會變）
     const needs = Array.isArray(opts.use) ? opts.use.slice() : [];
     const useTried = new Set(), used = [];
+    const dropList = Array.isArray(opts.drop) ? opts.drop : [], dropped = [];
     for (let pass = 0; pass < 6; pass++) {
       await gameScroll(cx, cy, 12);
       await sleep(450);
@@ -1546,7 +1547,7 @@
           const name = raw;
           const n = Number((name.match(/[x×X]\s*(\d+)/) || [])[1] || 1);
           const xi = H.item(f.id);
-          const covers = needs.length && used.length < 3 && xi && xi.slot === 0 && !useTried.has(f.id) ? needs.filter(nd => (xi[nd] || 0) > 0) : [];
+          const covers = needs.length && used.length < 3 && xi && xi.slot === 0 && !useTried.has(f.id) && (!opts.useIds || opts.useIds.includes(f.id)) ? needs.filter(nd => (xi[nd] || 0) > 0) : [];
           if (covers.length) {
             useTried.add(f.id);
             const bl = await O.ocrRegion(bmp, lay, { x0: c2.x0 + 0.76 * w, x1: c2.x0 + 0.92 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 1, targetWidth: 200 });
@@ -1562,7 +1563,8 @@
               break;
             }
           }
-          const key = canEquip && !equipTried.has(f.id) ? emptySlotFor(inv, H.item(f.id)) : null;
+          const up = canEquip && !equipTried.has(f.id) ? (emptySlotFor(inv, H.item(f.id)) ? { slot: emptySlotFor(inv, H.item(f.id)), why: '空著' } : H.upgradeSlot(inv, f.id)) : null;
+          const key = up ? up.slot : null;
           if (key) {
             equipTried.add(f.id);
             const bl = await O.ocrRegion(bmp, lay, { x0: c2.x0 + 0.76 * w, x1: c2.x0 + 0.92 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 1, targetWidth: 200 });
@@ -1573,7 +1575,21 @@
               await gameClick(C.x + (c2.x0 + 0.86 * w) * C.w, b.y);
               await sleep(700);
               inv.equip[key] = f.id;
-              equipped.push(itemName(f.id));
+              equipped.push(itemName(f.id) + (up.why && up.why !== '空著' ? `（${up.why}）` : ''));
+              equipAgain = true;
+              break;
+            }
+          }
+          // 整理背包：丟掉計畫裡的那一樣（每次最多一樣）；「丟掉」鍵在使用／穿上鍵的右邊，讀得到才點
+          if (dropList.includes(f.id) && !dropped.length) {
+            const bl = await O.ocrRegion(bmp, lay, { x0: c2.x0 + 0.86 * w, x1: Math.min(0.99, c2.x0 + 1.04 * w), y0: r.y0, y1: r.y1 }, { base, maxLines: 1, targetWidth: 240 });
+            const b = bl.find(l => /丟|扔/.test(l.text));
+            dbg.push('  丟掉鍵？' + bl.map(l => l.text).join('/'));
+            if (b) {
+              await gameClick(b.x, b.y);
+              await sleep(700);
+              await confirmDrop(lay);
+              dropped.push(itemName(f.id));
               equipAgain = true;
               break;
             }
@@ -1596,6 +1612,7 @@
     await gameScroll(cx, cy, -40);
     if (equipped.length) { inv.equipped = equipped; showPlay('🎒 穿上了：' + equipped.join('、')); }
     if (used.length) inv.used = used;
+    if (dropped.length) inv.dropped = dropped;
     inv.bag = bag;
     inv.rowsAt = rowsAt;
     lastInvDebug = dbg;
@@ -1603,7 +1620,36 @@
   }
 
   // 按 B 開背包 → 讀裝備與物品 → 再按 B 關掉；結果存在 S.inv
-  async function readInvNow(reason) {
+  // 按了「丟掉」之後如果跳出確認框：只點很短的「確定／丟掉／是」鍵
+  async function confirmDrop(lay) {
+    const bmp = await captureBitmap(true);
+    if (!bmp) return;
+    try {
+      const ls = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.25, x1: 0.75, y0: 0.3, y1: 0.78 }, { base: chrome.runtime.getURL(''), maxLines: 8 });
+      if (!ls.some(l => /丟|確定|確認/.test(l.text))) return;
+      const ok = ls.find(l => l.text.trim().length <= 6 && /^(確定|確認|丟掉|丟吧|是|好)/.test(l.text.trim()));
+      if (ok) { await gameClick(ok.x, ok.y); await sleep(600); }
+    } finally { bmp.close(); }
+  }
+  // 背包滿了：先用掉缺的（挑便宜的），再丟掉一樣最沒用的
+  let tidyAt = 0, gotSig = '';
+  async function tidyBag(why) {
+    tidyAt = Date.now();
+    const H = globalThis.HulinShop;
+    if (!H || !H.ready) return;
+    const known = S.inv && (S.invFor === (S.charName || '') || similarName(S.invFor, S.charName)) && Date.now() - S.invAt < 300000 ? S.inv : await readInvNow('背包滿了，先看看裡面');
+    if (!known) return;
+    const pl = H.tidyPlan(known, vitals || {});
+    if (!pl.use.length && !pl.drop.length) { showPlay('🎒 背包滿了，但沒有可以用掉或丟掉的東西'); return; }
+    showPlay(`🎒 ${why}：${[pl.use.length ? '用掉 ' + pl.use.map(itemName).join('、') : '', pl.drop.length ? '丟掉 ' + pl.drop.map(itemName).join('、') : ''].filter(Boolean).join('；')}`);
+    const inv = await readInvNow(why, { use: pl.needs, useIds: pl.use, drop: pl.drop });
+    if (inv) {
+      const msg = [(inv.used || []).length ? '用了 ' + inv.used.join('、') : '', (inv.dropped || []).length ? '丟了 ' + inv.dropped.join('、') : ''].filter(Boolean).join('；');
+      if (msg) { showPlay('🎒 整理背包：' + msg); logEvent('use', '整理背包 → ' + msg); }
+      else if (pl.drop.length) showPlay('🎒 整理背包：找不到「丟掉」鍵，這次沒丟（請截圖背包畫面給我）');
+    }
+  }
+  async function readInvNow(reason, opts) {
     if (busy) { await sleep(300); if (busy) return null; }
     busy = true;
     cancelPending();
@@ -1615,7 +1661,7 @@
       await withPanelHidden(async () => {
         for (let attempt = 0; attempt < 3 && !inv; attempt++) {
           if (attempt) await sleep(600);
-          inv = await readInvWhileOpen();
+          inv = await readInvWhileOpen(opts);
         }
       });
       // 讀不到內容也要確認背包是不是開著：開著就關掉，不然全自動會一直對著背包亂點
@@ -1625,7 +1671,7 @@
         if (bmp) { try { open = !!globalThis.HulinOcr.findSheetRegion(bmp, layout()); } finally { bmp.close(); } }
       }
       if (open) { await gameKey('b', 'KeyB', 66); await sleep(600); }
-      if (inv) storeInv(inv);
+      if (inv) { storeInv(inv); if (inv.dropped && S.inv && S.inv.used != null) { S.inv.used = Math.max(0, S.inv.used - inv.dropped.length); save(); } }
       else showPlay('🎒 讀不到背包內容' + (open ? '（背包已關上）' : '（背包可能沒打開）'));
     } catch (e) {
       showPlay('🎒 讀背包失敗：' + String((e && e.message) || e));
@@ -1642,7 +1688,7 @@
     if (shopVisit !== mark) for (const [id, n] of Object.entries(d.gained)) L.bought(LM, id, n);
     for (const [id, n] of Object.entries(d.lost)) { const x = H.item(id); if (x && (x.slot === 0 || id === 'duct_tape' || H.mods().some(m => m.item === id))) L.used(LM, id, n); }
     for (const w of d.broke) {
-      L.weaponBroke(LM); logEvent('break', itemName(w));
+      L.weaponBroke(LM); logEvent('break', itemName(w)); if (S.modsDone) delete S.modsDone[w];
       curRun.steps = L.pushStep(curRun.steps || [], { evt: 'broke', t: Date.now(), title: `「${itemName(w)}」壞了`, v: {}, has: L.haves(prev, H.item) });
     }
     saveLearn();
@@ -1651,6 +1697,7 @@
     const keep = Object.assign({}, inv);
     delete keep.rowsAt; delete keep.equipped; delete keep.used;
     noteInv(S.inv && (S.invFor === (S.charName || '') || similarName(S.invFor, S.charName)) ? S.inv : null, keep);
+    if (S.invFor !== (S.charName || '') && !similarName(S.invFor, S.charName)) S.modsDone = {};   // 換角色：強化紀錄重來
     S.inv = keep; S.invAt = Date.now(); S.invFor = S.charName || '';
     save();
     showPlay('🎒 ' + (inv.equipped ? '穿上了 ' + inv.equipped.join('、') + '。' : '') + '背包：' + invText(keep));
@@ -2121,10 +2168,24 @@
       readInvNow('逛商店前先看背包').then(inv => { if (inv) analyzeNow(true); });
       return;
     }
+    // 背包滿了（讀到的格數滿了，或劇情寫放不下）：開背包整理，3 分鐘最多一次
+    const storyNow = lastRes && lastRes.story ? lastRes.story.slice(-6).join(' ') : '';
+    if (S.autoPlay && lastRes && lastRes.kind === 'choice' && !busy && Date.now() - tidyAt > 180000 &&
+        ((S.inv && S.inv.cap && S.inv.used >= S.inv.cap) || /背包.{0,6}(滿了|已滿|放不下)|放不下了|裝不下|沒有空位|沒地方放/.test(storyNow))) {
+      tidyBag('背包滿了').then(() => analyzeNow(true));
+      return;
+    }
+    // 劇情裡撿到裝備（「得到「…」」）而且比身上的好、或那個欄位空著：開背包換上
+    { const H = globalThis.HulinShop, gm = [...storyNow.matchAll(/得到\s*[「『]([^」』]{1,12})[」』]/g)].pop();
+      if (S.autoPlay && S.autoBuy !== false && gm && gm[0] !== gotSig && H && H.ready && S.inv) {
+        gotSig = gm[0];
+        const f = H.findItem(gm[1], 0.6), x = f && H.item(f.id);
+        if (x && x.slot >= 3 && (emptySlotFor(S.inv, x) || H.upgradeSlot(S.inv, f.id))) equipPending = true;
+      } }
     // 剛買了裝備：離開商店、回到一般選項時開背包，把它穿到空著的欄位
     if (S.autoPlay && S.autoBuy !== false && equipPending && lastRes && !lastRes.shop && (lastRes.kind === 'choice' || lastRes.kind === 'continue')) {
       equipPending = false;
-      readInvNow('穿上剛買的裝備').then(inv => { if (inv) analyzeNow(true); });
+      readInvNow('換上比較好的裝備').then(inv => { if (inv) analyzeNow(true); });
       return;
     }
     // 全自動＋連續玩：在大廳就準備好、開始下一局
@@ -2288,7 +2349,7 @@
         if (shopRead) {
           // 上一次點「購買」之後硬幣少了＝真的買到了：記進背包
           if (lastBuy && shopRead.coins != null && lastBuy.coins != null && shopRead.coins < lastBuy.coins) {
-            if (S.inv) { S.inv.bag = S.inv.bag || {}; if (lastBuy.id) S.inv.bag[lastBuy.id] = (S.inv.bag[lastBuy.id] || 0) + 1; }
+            if (S.inv) { S.inv.bag = S.inv.bag || {}; if (lastBuy.id) S.inv.bag[lastBuy.id] = (S.inv.bag[lastBuy.id] || 0) + 1; if (S.inv.used != null) S.inv.used++; }
             if (lastBuy.id) { S.bought = S.bought || {}; S.bought[lastBuy.id] = (S.bought[lastBuy.id] || 0) + 1; }
             if (lastBuy.id && LM && Learn()) { Learn().bought(LM, lastBuy.id, 1); saveLearn(); }
             save();
@@ -2403,7 +2464,7 @@
     if (!S.autoPlay || S.autoCraft === false || !lastRes || lastRes.kind !== 'choice' || gearOpen || busy) return false;
     const H = globalThis.HulinShop;
     if (!S.inv || !H || !H.ready || Date.now() - craftAt < 120000) return false;
-    const pl = H.craftPlan(S.inv).filter(c => c.auto);
+    const pl = H.craftPlan(S.inv, { done: S.modsDone || {} }).filter(c => c.auto);
     if (!pl.length) return false;
     craftAt = Date.now();
     craftNow(pl.slice(0, 2)).then(() => analyzeNow(true));
@@ -2542,7 +2603,9 @@
     }
     craftLog.push(`${c.why} → ${res}`);
     const outName = nm(c.out);
-    if (res && /得到|做出|成功|完成/.test(res) && !/還沒有|拼不起來|不行|失敗/.test(res)) return true;
+    if (res && /得到|做出|成功|完成|強化|變得|更鋒利|更準|附上|加上/.test(res) && !/還沒有|拼不起來|不行|失敗|已經/.test(res)) return true;
+    // 強化：遊戲說這把已經上過了 → 記下來，下次不要再試
+    if (c.kind === 'mod' && res && /已經/.test(res)) { S.modsDone = S.modsDone || {}; (S.modsDone[c.out] = S.modsDone[c.out] || []).push(c.mod); save(); }
     // 沒成功：把東西拿回來
     if (y != null) { await gameClick(C.x + 0.8625 * C.w, y); await sleep(500); }
     return false;
@@ -2576,6 +2639,13 @@
       if (inv) {
         inv.bag = inv.bag || {};
         for (const c of made) {
+          if (c.kind === 'mod') {   // 強化：武器還在手上，只用掉強化材料；記下這把武器上過什麼
+            const m = c.put[1];
+            if (inv.bag[m]) inv.bag[m]--;
+            S.modsDone = S.modsDone || {};
+            (S.modsDone[c.out] = S.modsDone[c.out] || []).push(c.mod);
+            continue;
+          }
           for (const i of c.put) if (!c.tools.includes(i)) { if (inv.bag[i]) inv.bag[i]--; else for (const k of ['右手', '左手']) if (inv.equip && inv.equip[k] === i) { inv.equip[k] = null; break; } }
           inv.bag[c.out] = (inv.bag[c.out] || 0) + c.n;
           const o = globalThis.HulinShop.item(c.out);
@@ -2583,7 +2653,7 @@
         }
         save();
       }
-      const txt = made.map(c => itemName(c.out) + (c.n > 1 ? '×' + c.n : '')).join('、');
+      const txt = made.map(c => c.kind === 'mod' ? c.why.split('←')[0].trim() : itemName(c.out) + (c.n > 1 ? '×' + c.n : '')).join('、');
       showPlay('🛠 合成了：' + txt);
       logEvent('craft', made.map(c => c.why).join('；'));
     } else showPlay('🛠 這次沒合成成功' + (craftLog.length ? '（' + craftLog[craftLog.length - 1].slice(0, 60) + '）' : ''));

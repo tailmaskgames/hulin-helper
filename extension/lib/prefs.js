@@ -103,8 +103,27 @@
 
       // ③ 習慣學習
       o.pkind = optionKind(o);
-      // ⑤ 玩法模式：逃跑避戰＝能不打就不打；戰鬥＝主動去打怪（打怪拿經驗和掉落）
+      // ⑤ 玩法模式：逃跑避戰＝能不打就不打、盡量多走安全的樓層；戰鬥＝主動去打怪（打怪拿經驗和掉落）
       const style = settings.playstyle || 'balance';
+      const curId = res.guide && res.guide.level ? res.guide.level.id : '';
+      // 一個樓層有多安全：攻略的危險度（低／中低／中／中高／高／極高），攻略沒有的層看 wiki 的安全等級
+      const safeOf = id => {
+        const lv = R && R.ready ? R.level(id) : null;
+        if (!lv) return null;
+        const label = G && G.lvShort ? G.lvShort(lv.label) : lv.label;
+        const DV = { 低: 1.4, 中低: 1.2, 中: 0.8, 中高: -0.2, 高: -0.9, 極高: -3, 极高: -3 };
+        let v = DV[lv.danger];
+        const wk = Wk ? Wk.level(lv.label) : null;
+        const ws = wk && wk.safety ? wk.safety : '';
+        if (/死局|死區|極度危險|极度危险|極不安全/.test(ws)) v = Math.min(v == null ? 0 : v, -3);
+        else if (/^安全|偏安全|一般/.test(ws)) v = Math.max(v == null ? -9 : v, /^安全/.test(ws) ? 1.2 : 0.6);
+        else if (/危險|危害/.test(ws) && v == null) v = -1;
+        if (v == null) v = 0;
+        if (/\./.test(lv.num)) v -= 0.4;          // 小數點層多半是支線，比較難回主線
+        const sup = Wk ? Wk.supplyOf(lv.label) : null;
+        return { v, sup, label: label + (lv.danger ? `，危險度${lv.danger.replace('极', '極')}` : ws ? `，${ws}` : '') };
+      };
+      const here = style === 'flee' && curId ? safeOf(curId) : null;
       if (style !== 'balance') {
         const fightIn = o.pkind === '戰鬥' || /戰鬥/.test(String(g.success || '')) || !!(g.path && /戰鬥/.test(g.path.text || ''));
         const fightMaybe = !fightIn && /戰鬥/.test(String(g.failure || ''));
@@ -116,6 +135,28 @@
           else if (fightMaybe) { adj = -1.2; note = '🏃 逃跑避戰：失敗會打起來'; }
           else if (sneak) { adj = 0.6; note = '🏃 逃跑避戰：繞開／躲開'; }
           if (o.check && o.check.stat && /敏捷|感知/.test(o.check.stat)) { adj += 0.3; note = note || `🏃 逃跑避戰：${o.check.stat}檢定`; }
+          const add = (v, t) => { adj += v; note = (note ? note + '；' : '🏃 逃跑避戰：') + t; };
+          // 盡量多走安全的樓層：會換到安全層的選項加分（越安全越多），換到危險層的扣分；物資層再加分
+          const sv = dests.map(safeOf).filter(x => x);
+          if (sv.length) {
+            const v = sv.reduce((t, x) => t + x.v, 0) / sv.length;
+            const best = sv.slice().sort((p, q) => q.v - p.v)[0];
+            add(v, v > 0 ? `換到安全的層（${best.label}）` : `會去危險的層（${sv.slice().sort((p, q) => p.v - q.v)[0].label}）`);
+            const sup = Math.max(...sv.map(x => x.sup == null ? -1 : x.sup));
+            if (sup >= 0.5) add(0.8 * sup, '那一層物資多');
+          }
+          // 現在在危險層：盡快離開（換樓層、推進出口進度的選項加分）
+          if (here && here.v < 0) {
+            if (dests.length && !(sv.length && sv.every(x => x.v <= -2))) add(1.2, '危險層，盡快離開');
+            else if (/出口進度\s*\+/.test(String(g.success || ''))) add(0.6, '危險層，推進出口');
+          }
+          // 現在在物資層：多跑一下（先不急著離開，會拿到東西的選項加分）
+          if (here && here.sup != null && here.sup >= 0.5 && !(here.v < 0)) {
+            if (dests.length) add(-0.8, '物資層，先多跑一下');
+            if (/(^|；|〔)(隨機)?得|幣\s*\+|撿|拿到|物資/.test(String(g.success || ''))) add(0.6, '物資層，拿東西');
+          }
+          // 力量檢定拿東西：成功率夠就值得試
+          if (o.check && o.check.stat === '力量' && (o.check.p == null || o.check.p >= 0.5) && /(^|；|〔)(隨機)?得|幣\s*\+/.test(String(g.success || ''))) add(0.4, '力量檢定拿東西');
         } else if (style === 'fight') {
           if (fightIn) { adj = 2.5; note = '⚔ 戰鬥模式：主動迎戰'; }
           else if (fightMaybe) { adj = 0.8; note = '⚔ 戰鬥模式：可能打起來'; }

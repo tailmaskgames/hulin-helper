@@ -310,7 +310,7 @@
     support: { name: '多人輔助', stats: ['魅力', '感知', '智力', '敏捷', '體質', '力量'] },
     combat: { name: '戰鬥', stats: ['力量', '敏捷', '體質', '感知', '智力', '魅力'] },
     // 玩法模式用的配點順序
-    flee: { name: '逃跑避戰', stats: ['敏捷', '感知', '體質', '智力', '魅力', '力量'] },
+    flee: { name: '逃跑避戰', stats: ['敏捷', '感知', '力量', '體質', '智力', '魅力'] },
     fight: { name: '戰鬥', stats: ['力量', '敏捷', '體質', '感知', '智力', '魅力'] },
   };
   // 玩法模式 → 商店倍率：逃跑避戰＝逃跑／先攻／敏捷／感知的東西；戰鬥＝武器、傷害、命中、護甲、力量／敏捷／體質
@@ -468,7 +468,10 @@
   }
 
   // 升級配點：照流派順序挑第一個還沒到上限的屬性（sheet：目前六項數值）
+  // 逃跑避戰的配點：先把敏捷、感知拉到 3，力量補到 2（搜刮、撬東西常用力量檢定），再往上加
+  const STEPS = { flee: [['敏捷', 3], ['感知', 3], ['力量', 2], ['敏捷', 5], ['感知', 4], ['力量', 3], ['體質', 3], ['感知', 5]] };
   function nextStatPoint(sheet, build, cap) {
+    for (const [a, n] of STEPS[build] || []) if (sheet && sheet[a] != null && sheet[a] < n) return a;
     const order = (BUILDS[build] || BUILDS.solo).stats;
     cap = cap || 5;
     return order.find(a => !sheet || sheet[a] == null || sheet[a] < cap) || order[0];
@@ -534,12 +537,31 @@
         auto: used.every(([, n]) => n === 1),                   // 一次要放好幾個（疊起來）的配方先不自動做
         why: `${nm(r.out)}${r.n > 1 ? '×' + r.n : ''} ← ${used.map(([i, n]) => nm(i) + (n > 1 ? '×' + n : '')).join('＋')}${tools.length ? '（工具：' + tools.map(nm).join('、') + '）' : ''}` });
     }
+    // 武器強化：手上的武器＋背包裡的強化材料（磨刀石、鱗粉、瞄準鏡…）→ 直接強化。
+    // 修耐久的（膠帶、墊鐵片…）不在這裡做：讀不到武器現在的耐久，等武器快壞再修。
+    // done＝{ 武器id: [已經上過的強化 id] }，同一把武器同一種強化不重複上
+    if (opts.mods !== false) {
+      const done = opts.done || {};
+      for (const w of hand) {
+        const x = it(w);
+        if (!x || x.slot !== 3 || x.personal || x.conjured) continue;
+        for (const md of DB.mods) {
+          if (md.repair || !(have[md.item] > 0) || (done[w] || []).includes(md.id)) continue;
+          const mv = modValue(md, w);
+          if (mv.k < 0.8) continue;
+          const nm = i => (it(i) ? it(i).n : i);
+          const eff = [md.damage ? `傷害+${md.damage}` : '', md.hit ? `命中+${md.hit}` : '', md.effect ? `附加效果${md.chance ? ' ' + md.chance + '%' : ''}` : ''].filter(Boolean).join('、');
+          out.push({ id: 'mod:' + md.id, kind: 'mod', mod: md.id, out: w, n: 1, put: [w, md.item], tools: [], gain: 1.5 + (md.damage || 0) + (md.hit || 0) * 0.6,
+            auto: true, why: `強化${nm(w)}：${md.name}（${eff}）← ${nm(md.item)}` });
+        }
+      }
+    }
     // 同一樣材料可能好幾個配方都要：照划算程度排，只留材料不衝突的
     out.sort((a, b) => b.gain - a.gain);
     const left = Object.assign({}, have), pick = [];
     for (const c of out) {
       const need = {};
-      for (const i of c.put) if (!c.tools.includes(i)) need[i] = (need[i] || 0) + 1;
+      for (const i of c.put) if (!c.tools.includes(i) && !(c.kind === 'mod' && i === c.out)) need[i] = (need[i] || 0) + 1;
       if (Object.keys(need).every(i => (left[i] || 0) >= need[i])) { for (const i in need) left[i] -= need[i]; pick.push(c); }
     }
     return pick;
@@ -601,7 +623,64 @@
     return res;
   }
 
-  const api = { load, findItem, parseInventory, rank, plan, craftPlan, craftAll, effectText, recipes: () => (DB ? DB.recipes : []), mods: () => (DB ? DB.mods : []), equipStats, levSim, item: it, get ready() { return !!DB; }, EQUIP_ROWS, BUILDS, nextStatPoint, attrMult };
+  // ---------- 換裝備：背包裡的比身上的好就換上 ----------
+  // 回傳 { slot, why } 或 null。武器：傷害多 1 以上，或傷害一樣但耐用很多；其他裝備：多 2 種以上數值而且沒有變差，
+  // 或護甲多、背包格數多（背包變小可能裝不下，不換）
+  const dmgOf = x => Math.max(x.damage || 0, x.damageTwoHanded || 0);
+  function upgradeSlot(inv, id) {
+    const x = it(id);
+    if (!x || !inv || !inv.equip || !SLOT_OF[x.slot] || x.personal || x.locked) return null;
+    const slots = SLOT_OF[x.slot];
+    const empty = slots.find(k => inv.equip[k] === null);
+    if (empty && x.slot !== 3) return { slot: empty, why: '空著' };
+    const curKey = x.slot === 3 ? '右手' : slots[0];
+    const curId = inv.equip[curKey];
+    if (curId === null) return { slot: curKey, why: '空著' };
+    if (!curId || curId === id || String(curId).startsWith('?')) return null;   // 沒讀到、或認不出身上的是什麼：不換
+    const c = it(curId);
+    if (!c) return null;
+    if (x.slot === 3) {
+      const d = dmgOf(x) - dmgOf(c), dx = x.durability || 99, dc = c.durability || 99;
+      if (d >= 1 && !(dx <= 6 && dc >= 15)) return { slot: curKey, why: `傷害 ${dmgOf(c)} → ${dmgOf(x)}` };
+      if (d === 0 && dx >= dc + 8) return { slot: curKey, why: `一樣傷害，耐久 ${dc} → ${dx}` };
+      return null;
+    }
+    if (x.slot === 8) return (x.capacity || 0) > (c.capacity || 0) ? { slot: curKey, why: `背包格數 ${c.capacity || 0} → ${x.capacity}` } : null;
+    const a = equipStats(x), b = equipStats(c);
+    delete a.耐久; delete b.耐久;
+    const gain = Object.keys(a).filter(k => a[k] > (b[k] || 0)), loss = Object.keys(b).filter(k => b[k] > (a[k] || 0));
+    if (loss.length) return null;
+    if (gain.length >= 2 || (a.護甲 || 0) > (b.護甲 || 0)) return { slot: curKey, why: `比「${c.n}」好：${gain.join('、')}` };
+    return null;
+  }
+
+  // ---------- 背包滿了：先用掉用得上的，再丟掉最沒用的 ----------
+  // vitals：{ hp, san, food, water }（0～1）。回傳 { use:[id], needs:[heal|calm|food|water], drop:[id], why:{id: 理由} }
+  function tidyPlan(inv, vitals) {
+    const res = { use: [], needs: [], drop: [], why: {} };
+    if (!DB || !inv || !inv.bag) return res;
+    const v = vitals || {};
+    const full = inv.cap != null && inv.used != null && inv.used >= inv.cap;
+    // 用掉：缺什麼就用便宜的那一樣（好東西留到真的需要）
+    const lack = { heal: v.hp != null && v.hp < 0.85, calm: v.san != null && v.san < 0.85, food: v.food != null && v.food < 0.8, water: v.water != null && v.water < 0.8 };
+    for (const nd of Object.keys(lack).filter(k => lack[k])) {
+      const ids = Object.keys(inv.bag).filter(i => inv.bag[i] > 0 && it(i) && it(i).slot === 0 && (it(i)[nd] || 0) > 0 && !res.use.includes(i));
+      ids.sort((p, q) => consumableValue(it(p)) - consumableValue(it(q)));
+      if (ids[0]) { res.use.push(ids[0]); res.needs.push(nd); res.why[ids[0]] = `${{ heal: '體力', calm: '理智', food: '飢餓', water: '口渴' }[nd]}沒滿，先用掉`; }
+      if (res.use.length >= 2) break;
+    }
+    // 丟掉：用掉之後還是滿的，丟一樣最沒價值的（工具、配方材料、能換上的裝備、認不出來的都不丟）
+    if (full && inv.used - res.use.length >= inv.cap) {
+      const crafting = new Set(craftPlan(inv, { min: 0.5 }).flatMap(c => c.put));
+      const cand = Object.keys(inv.bag).filter(i => inv.bag[i] > 0 && it(i) && !it(i).personal && !it(i).locked && !crafting.has(i) && !res.use.includes(i) && !upgradeSlot(inv, i))
+        .map(i => ({ i, w: itemWorth(inv, i, true) / Math.max(1, inv.bag[i] > 1 ? 1.5 : 1) }))
+        .sort((p, q) => p.w - q.w);
+      if (cand[0] && cand[0].w < 2) { res.drop.push(cand[0].i); res.why[cand[0].i] = `背包滿了，這樣最沒用（價值 ${cand[0].w.toFixed(1)}）`; }
+    }
+    return res;
+  }
+
+  const api = { load, findItem, parseInventory, rank, plan, craftPlan, craftAll, effectText, upgradeSlot, tidyPlan, recipes: () => (DB ? DB.recipes : []), mods: () => (DB ? DB.mods : []), equipStats, levSim, item: it, get ready() { return !!DB; }, EQUIP_ROWS, BUILDS, nextStatPoint, attrMult };
   root.HulinShop = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
