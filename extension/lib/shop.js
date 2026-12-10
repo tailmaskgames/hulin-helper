@@ -103,27 +103,31 @@
 
   // ---------- 背包畫面 → 背包狀態 ----------
   // lines：右側清單的 OCR 行（可以是裝備區和捲到下面的物品區合在一起）
-  const SLOT_RE = /^[\[［【(（|「『]?\s*([㐀-鿿]{2})\s*[\]］】)）|」』]\s*(.*)$/;
-  const TYPE_WORDS = /(消耗品|工具|道具|武器|彈藥|頭部|身體|腳部|飾品|背包|手套|斗篷|腰間|鑰匙|紙條|裝備)\s*$/;
+  // 左邊被切掉時只剩一個字（「包]破舊的小背包」）也算
+  const SLOT_RE = /^[\[［【(（|「『]?\s*([㐀-鿿]{1,2})\s*[\]］】)）|」』]\s*(.*)$/;
+  // 欄位類型（背包、頭部…）前面要有空白：「登山背包」「破舊的小背包」這種名字本身就以「背包」結尾，不是「名稱＋類型」
+  const TYPE_WORDS = /(消耗品|工具|道具|武器|彈藥|鑰匙|紙條|裝備)\s*$|\s(頭部|身體|腳部|飾品|背包|手套|斗篷|腰間)\s*$/;
   function parseInventory(lines) {
     const inv = { equip: {}, bag: {}, coins: null, used: null, cap: null, seen: false };
     let rowIdx = 0;
     for (let li = 0; li < lines.length; li++) {
       const raw = lines[li];
       // 有裝備的那一列前面有「?」圖示，OCR 會讀成「? [右手] …」「5 [右手] …」
-      const t = String(raw.text || raw).trim().replace(/^.{0,3}?\s*(?=[\[［【][㐀-鿿]{2}[\]］】」』])/, '');
+      const t = String(raw.text || raw).trim().replace(/^.{0,3}?\s*(?=[\[［【][㐀-鿿]{2}[\]］】」』]|[㐀-鿿][\]］】])/, '');
       let m;
       if ((m = t.match(/(\d+)\s*\/\s*(\d+)\s*格/))) { inv.used = Number(m[1]); inv.cap = Number(m[2]); inv.seen = true; }
       if ((m = t.match(/硬幣\s*(\d+)/))) inv.coins = Number(m[1]);
       if ((m = t.match(SLOT_RE))) {
         // 欄位名稱常錯一個字（腳部→從部、腰間→其間），對不上就用固定順序
-        let slot = EQUIP_ROWS.find(s => s.slice(0, 2) === m[1]) ||
+        const one = m[1].length === 1 ? EQUIP_ROWS.find(s => s[1] === m[1] && EQUIP_ROWS.indexOf(s) >= rowIdx) : null;
+        let slot = one || EQUIP_ROWS.find(s => s.slice(0, 2) === m[1]) ||
           EQUIP_ROWS.find(s => levSim(s.slice(0, 2), m[1]) >= 0.5 && EQUIP_ROWS.indexOf(s) >= rowIdx) || EQUIP_ROWS[rowIdx];
         if (slot === '飾品' && '飾品' in inv.equip) slot = '飾品2';
         rowIdx = Math.min(EQUIP_ROWS.length - 1, EQUIP_ROWS.indexOf(slot) + 1);
         const v = m[2].trim();
         inv.seen = true;
-        if (!v || /^[一—\-－~_.。]+$/.test(v) || /^空手/.test(v)) { inv.equip[slot] = null; continue; }
+        // 空欄位顯示「—」，常讀成「–」「?–」「一」
+        if (!v || /^[?？\s]*[一—\-－–~_.。]*$/.test(v) || /^空手/.test(v)) { inv.equip[slot] = null; continue; }
         // 下一行是這件裝備的說明（數值），拿來幫忙認名稱
         const nx = lines[li + 1] ? String(lines[li + 1].text || lines[li + 1]) : '';
         const it = findItem(v.split(/[（(]/)[0], 0.5, SLOT_RE.test(nx.trim()) ? '' : nx);

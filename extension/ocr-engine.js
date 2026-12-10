@@ -431,7 +431,7 @@
     if (best[best.length - 1].cy - best[0].cy > pitch * 6.5) return null; // 不像同一塊屬性區
     const left = best.reduce((a, r) => a + r.left, 0) / best.length;
     const top = best[0].cy - pitch * 2.6;                                     // 往上多抓「屬性」標題（和 0 分的力量列）
-    const bottom = Math.max(best[best.length - 1].cy, best[0].cy + pitch * 5) + pitch * 0.8;
+    const bottom = Math.max(best[best.length - 1].cy, best[0].cy + pitch * 5) + pitch * 1.4;   // 0.8 太貼：最後一列（0 分的魅力）碰到下緣會被當成切一半的行丟掉
     const px0 = Math.max(0, left - s * 7), px1 = Math.min(W, left + s * 16);
     const py0 = Math.max(0, top), py1 = Math.min(H, bottom);
     // 換回畫布比例
@@ -563,5 +563,8 @@
     };
   }
 
-  root.HulinOcr = { process, ocrRegion, ocrBlock, readSheet, findSheetRegion, findBoxColumns, getPool, setEngine, engineInfo, resetCache, setLowMem, lowMem, isOom, noteOom };
+  // 小幫手被重新載入、這一份程式失效了：關掉所有辨識 worker（不然舊版的 PaddleOCR 一直佔著顯示卡，新版載不起來）
+  function shutdown() { dropTess(); dropPaddle(); }
+
+  root.HulinOcr = { shutdown, process, ocrRegion, ocrBlock, readSheet, findSheetRegion, findBoxColumns, getPool, setEngine, engineInfo, resetCache, setLowMem, lowMem, isOom, noteOom };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

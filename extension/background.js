@@ -1,4 +1,4 @@
-// 背景：只負責截圖（需要使用者按過擴充功能圖示或 Alt+Q 授權 activeTab）。
+// 背景：只負責截圖（host_permissions 有 <all_urls>，不用再按圖示或 Alt+Q 授權；只有遊戲分頁的 content script 會要求截圖，而且只截它自己是使用中分頁的時候）。
 // OCR 在遊戲分頁自己的 content script 裡做：背景／offscreen 程序在 Windows 11 會被降成效率模式，慢十幾倍。
 'use strict';
 
@@ -73,6 +73,23 @@ chrome.notifications.onClicked.addListener(id => {
   chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
   chrome.notifications.clear(id).catch(() => {});
   delete notifTabs[id];
+});
+
+// 重新載入小幫手（面板「重新載入小幫手」）：載入後把新版注入已經開著的遊戲分頁，不用重新整理遊戲
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.type === 'reloadExt') chrome.runtime.reload();
+});
+chrome.runtime.onInstalled.addListener(async () => {
+  try {
+    const cs = chrome.runtime.getManifest().content_scripts[0];
+    const tabs = await chrome.tabs.query({ url: cs.matches });
+    for (const t of tabs) {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: t.id }, func: () => { window.__hulinReinject = true; } });
+        await chrome.scripting.executeScript({ target: { tabId: t.id }, files: cs.js });
+      } catch (e) {}
+    }
+  } catch (e) {}
 });
 
 // 📚 查詢頁（委託／結局／怪物前綴／弱點抗性／合成配方）

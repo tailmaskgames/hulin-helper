@@ -1,10 +1,23 @@
 // 遊戲頁上的浮動建議面板
 (function () {
   'use strict';
-  if (window.__hulinHelper) return;
+  // 小幫手重新載入後，背景頁會把新版注入已經開著的遊戲分頁（不用重新整理遊戲）：
+  // 這時舊版已經失效，拿掉舊面板、換新版接手
+  if (window.__hulinHelper && !window.__hulinReinject) return;
+  window.__hulinReinject = false;
   window.__hulinHelper = true;
+  { const old = document.getElementById('hulin-helper-host'); if (old) old.remove(); }
 
   const Adv = globalThis.HulinAdvisor;
+  // 小幫手重新載入後，這一份（舊版）就失效了：停下所有動作、關掉辨識 worker，讓新版接手
+  let retired = false;
+  function retire() {
+    if (retired) return;
+    retired = true;
+    try { stopLoop(); cancelPending(); } catch (e) {}
+    try { globalThis.HulinOcr && globalThis.HulinOcr.shutdown && globalThis.HulinOcr.shutdown(); } catch (e) {}
+  }
+  const aliveTimer = setInterval(() => { let ok = false; try { ok = !!(chrome.runtime && chrome.runtime.id); } catch (e) {} if (!ok) { clearInterval(aliveTimer); retire(); } }, 2000);
   const REG = globalThis.HulinRegions;
   const STATS = Adv.STATS;
   // 目前知道的角色屬性（背包讀到的優先，其次是設定裡手動填的）：商店拿來調武器權重
@@ -41,11 +54,13 @@
   };
   let S = JSON.parse(JSON.stringify(DEFAULTS));
   let busy = false, timer = null, lastRes = null, lastRaw = null, statusMsg = '等待分析…', statusKind = '';
-  let nameCand = null, engineWarned = false;
+  let nameCand = null, nameCandN = 0, engineWarned = false;
   let pending = null, lastClickSig = null, sheetTried = '', playMsg = '';
   let nameMiss = 0, lastClickAt = 0, clickRetried = false, lastFreshAt = 0;
   let quickPrev = null, quickDirty = true, quickMoving = 0, hiddenAt = 0, sheetFailAt = 0, sheetTries = 0, sheetAutoAts = [];
   // 商店：第幾次逛（進商店 +1）、這次逛完了沒、背包讀過沒、上一次點的購買、點了沒反應的商品
+  let invIdleAt = 0, equipFails = 0, bagTitle = false, bagProbeAt = 0;
+  let fleeScrollAt = 0;      // 剛為了找「逃跑」捲過選項框：6 秒內還是沒看到就不再捲（這場可能根本不能逃）
   let equipPending = false, lastInvDebug = null, lastGear = null, gearLog = [], gearOpen = false;
   // 開局裝備：這次建角色挑了幾輪（OCR 偶爾漏按，最多補一輪）、已經挑到的東西（第二輪不要重複挑）
   let gearRounds = 0, gearHave = {};
@@ -89,12 +104,33 @@
   let SEEN = {}, seenSaveT = null, obs = null;
   const Seen = () => globalThis.HulinSeen;
   function saveSeen() { clearTimeout(seenSaveT); seenSaveT = setTimeout(() => chrome.storage.local.set({ hulinSeen: SEEN }).catch(() => {}), 1200); }
+  // 新房間紀錄（lib/sense.js，存在 hulinNovel）：攻略沒有的房間，記下所有選項、選了什麼、結果；也從結果學「哪些詞的選項比較好」
+  let NOVEL = null, novelSaveT = null;
+  const Sense = () => globalThis.HulinSense;
+  function saveNovel() { clearTimeout(novelSaveT); novelSaveT = setTimeout(() => { if (NOVEL) chrome.storage.local.set({ hulinNovel: NOVEL }).catch(() => {}); }, 1200); }
+  // 這個畫面是不是沒去過的房間：每個選項攻略都沒有資料、也沒有實戰紀錄
+  const isNovel = r => !!(r && r.kind === 'choice' && r.options.length && Sense() && r.options.every(o => !Sense().isKnown(o) && !(o.hits || []).some(h => h.seen)));
   const levelLabel = () => (lastRes && lastRes.guide && lastRes.guide.level ? lastRes.guide.level.label : '');
   // 選了第 i 個選項：記下攻略原本的預期，等下一個畫面看實際結果
   function startObs(i) {
     const Sn = Seen(), o = lastRes && lastRes.options[i];
     if (!Sn || !o || !['choice'].includes(lastRes.kind)) return;
     obs = { title: o.title, lv: curLevelId, lvLabel: levelLabel(), pred: Sn.predOf(o), exit: lastRes.exit ? lastRes.exit.cur : null, sig: sigOf(lastRes), n: 0, t: Date.now() };
+    const Sx = Sense();
+    if (Sx && NOVEL && isNovel(lastRes)) {
+      const ev = Sx.eventName(lastRes.story);
+      obs.novel = Sx.noteRoom(NOVEL, { lv: curLevelId, lvLabel: levelLabel() || lastRes.levelText || '', ev, header: lastRes.header,
+        opts: lastRes.options.map(x => ({ t: x.title, d: x.detail || '' })) });
+      saveNovel();
+      logEvent('novel', `新房間${ev ? '【' + ev + '】' : ''}：選「${String(o.title).slice(0, 14)}」`);
+    }
+  }
+  // 新房間的結果（text 空的＝沒事）
+  function novelOut(text) {
+    const Sx = Sense();
+    if (!Sx || !NOVEL || !obs || !obs.novel) return;
+    const r = Sx.outcome(NOVEL, obs.novel, obs.title, text);
+    if (r) { saveNovel(); showPlay(`📒 新房間記下來了：「${cut(obs.title, 12)}」→ ${r.out}`); }
   }
   // 每次分析完：畫面換了就讀結果；跟預期不一樣（或攻略沒寫）就記一筆
   function checkObs() {
@@ -107,7 +143,8 @@
     // 直接進戰鬥時，戰鬥畫面上看不到「你決定」那一行
     if (!out && lastRes.kind === 'combat' && obs.n === 1 && Date.now() - obs.t < 30000) out = { ev: '', fight: true, enemy: ctx.enemy || '', eff: {}, got: [], st: [], to: '' };
     if (!out) return;
-    if (Sn.isEmpty(out)) { if (lastRes.kind !== 'continue') obs = null; return; }   // 「繼續」畫面可能下一頁才有結果
+    if (Sn.isEmpty(out)) { if (lastRes.kind !== 'continue') { novelOut(''); obs = null; } return; }   // 「繼續」畫面可能下一頁才有結果
+    novelOut(Sn.textOf(out, true));
     const r = Sn.record(SEEN, obs.lv, obs.title, obs.pred, out);
     if (r) { saveSeen(); logEvent('seen', `「${String(obs.title).slice(0, 14)}」→ ${r.text}`); if (r.unexpected) showPlay(`📝 記下來了：「${cut(obs.title, 12)}」→ ${r.text}（跟攻略不一樣）`); }
     else saveSeen();
@@ -121,7 +158,7 @@
   }
   const learnEnv = () => ({ vitals: vitals || {}, has: learnHas() });
   const advCtx = () => Object.assign({}, S, { vitals, usedSkills: skillUse, skillMenuShut, prevKind: lastRes && lastRes.kind,
-    seen: SEEN, learn: learnM(), has: learnM() ? learnHas() : null, fleeAt: learnM() ? Learn().fleeAt(LM) : undefined, routeNext: routeNextNow() });
+    seen: SEEN, novel: NOVEL, fleeScrolled: Date.now() - fleeScrollAt < 6000, learn: learnM(), has: learnM() ? learnHas() : null, fleeAt: learnM() ? Learn().fleeAt(LM) : undefined, routeNext: routeNextNow() });
   // 記下這一步選了什麼（一局結束時回頭看）：i＝lastRes.options 的第幾個
   function logStep(i) {
     const L = Learn();
@@ -144,6 +181,7 @@
     try { const r = await chrome.storage.local.get('hulinRuns'); runs = Array.isArray(r.hulinRuns) ? r.hulinRuns : []; } catch (e) { runs = []; }
     try { const r = await chrome.storage.local.get('hulinLearn'); LM = Learn() ? Learn().fix(r.hulinLearn) : null; } catch (e) { LM = Learn() ? Learn().create() : null; }
     try { const r = await chrome.storage.local.get('hulinSeen'); SEEN = r.hulinSeen && typeof r.hulinSeen === 'object' ? r.hulinSeen : {}; } catch (e) { SEEN = {}; }
+    try { const r = await chrome.storage.local.get('hulinNovel'); NOVEL = Sense() ? Sense().fix(r.hulinNovel) : null; } catch (e) { NOVEL = Sense() ? Sense().create() : null; }
     if (!['main', 'route', 'avoid', 'learn'].includes(S.tab)) S.tab = 'main';
     curRun = runs.length && !runs[runs.length - 1].end ? runs[runs.length - 1] : null;
     // 上次沒正常結束、又已經超過 30 分鐘沒動靜（關掉分頁之類）：算中斷
@@ -406,6 +444,7 @@
         <div class="hint">讀不到選項時調小。</div>
         <label class="ck"><input type="checkbox" id="lowMemOn"><span>省記憶體模式<div class="hint" id="lowMemTxt">辨識常失敗、或電腦記憶體小時勾這個：只開 1 個辨識 worker、截圖縮小、攻略資料只載目前這一層、PaddleOCR 只用顯示卡版。重新整理遊戲頁後完全生效。</div></span></label>
         <label class="ck"><input type="checkbox" id="raw"><span>顯示辨識原文（除錯）</span></label>
+        <div class="acts"><button id="reloadExt" title="改了小幫手的程式後按這裡：重新載入擴充功能，並直接接回這個遊戲分頁（不用按 F5）">重新載入小幫手</button></div>
       </div></details>
       <details class="grp"><summary>自訂規則</summary><div class="gb">
         <div class="hint">一行一條：關鍵字1,關鍵字2 | 分數 | 說明</div>
@@ -631,6 +670,16 @@
     const Sn = Seen(), sc = Sn ? Sn.count(SEEN) : 0;
     h += `<div class="card"><h5>實戰紀錄<span class="sub">${sc} 個選項</span></h5>` + (sc ? Sn.recent(SEEN, 6).map(x => `<div class="kv"><span class="line1" title="${esc(x.title)}">${esc(cut(x.title, 14))}</span><span class="dim">${esc(cut(Sn.summarize(x).text, 22))}</span></div>`).join('') : '') +
       '<div class="hint">選了之後實際發生的事跟攻略不一樣（或攻略沒寫）就會記。下次同一層同一個選項，後面會多一段 [實戰]。</div>' + (sc ? '<div class="acts"><button id="snReset">清除實戰紀錄</button></div>' : '') + '</div>';
+    const Sx = Sense(), nc = Sx && NOVEL ? Sx.count(NOVEL) : 0;
+    if (Sx && NOVEL) {
+      const ws = Object.entries(NOVEL.words).filter(([, x]) => x.n >= 2).sort((a, b) => Math.abs(b[1].s / b[1].n) - Math.abs(a[1].s / a[1].n)).slice(0, 6);
+      h += `<div class="card"><h5>新房間紀錄<span class="sub">${nc} 間</span></h5>` +
+        (nc ? Sx.recent(NOVEL, 6).map(x => `<details class="fold" data-k="nv:${kAttr(Sx.roomKey(x))}"><summary>${esc(cut((x.lvLabel ? x.lvLabel + ' ' : '') + (x.ev ? '【' + x.ev + '】' : x.header || ''), 24))}<span class="dim">　${x.n} 次</span></summary>` +
+          `<div class="bits">選項：${esc(x.opts.map(o => o.t).join('／'))}</div><div class="bits">${esc(Sx.brief(x))}</div></details>`).join('') : '') +
+        (ws.length ? '<div class="bits">經驗：' + ws.map(([w, x]) => { const m = x.s / x.n; return `<span class="${m >= 0 ? 'good' : 'bad'}">「${esc(w)}」${m >= 0 ? '+' : ''}${(Math.round(m * 10) / 10)}</span>`; }).join('　') + '</div>' : '') +
+        '<div class="hint">攻略和實戰紀錄都沒有的房間，小幫手改照後室常識（🧭）和以前新房間的經驗（📚）選，並記下所有選項和結果。</div>' +
+        (nc ? '<div class="acts"><button id="nvExport">匯出 JSON</button><button id="nvReset">清除新房間紀錄</button></div>' : '') + '</div>';
+    }
     h += '<div class="acts"><button id="lnReset">重設學習紀錄</button></div>';
     const open = new Set([...v.querySelectorAll('details[open]')].map(d => d.dataset.k));
     v.innerHTML = h;
@@ -639,6 +688,16 @@
     $('lnReset').onclick = () => { if (!confirm('清除所有習慣學習紀錄？不能復原。')) return; LM = L.create(); saveLearn(); avoidChanged(); };
     const sr = $('snReset');
     if (sr) sr.onclick = () => { if (!confirm('清除所有實戰紀錄？不能復原。')) return; SEEN = {}; saveSeen(); avoidChanged(); };
+    const nr = $('nvReset');
+    if (nr) nr.onclick = () => { if (!confirm('清除所有新房間紀錄？不能復原。')) return; NOVEL = Sense().create(); saveNovel(); avoidChanged(); };
+    const ne = $('nvExport');
+    if (ne) ne.onclick = () => {
+      const url = URL.createObjectURL(new Blob([JSON.stringify(NOVEL, null, 1)], { type: 'application/json' }));
+      const a = document.createElement('a');
+      a.href = url; a.download = `hulin-novel-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    };
     const fx = $('lnFix');
     if (fx) fx.onclick = e => { const c = e.target.closest('.chip'); if (!c) return; L.fixLast(LM, c.dataset.c || null); saveLearn(); avoidChanged(); };
   }
@@ -1108,7 +1167,7 @@
 
   // 🛒 商店：每樣商品的優先度與理由；⭐＝依背包狀態建議買的（依序）
   function shopHtml(sh) {
-    let h = `<div class="sec"><h4>🛒 ${esc(sh.title || '商店')}　<span class="dim">硬幣 ${sh.coins != null ? sh.coins : '?'}${sh.cap ? `、背包 ${sh.used}/${sh.cap} 格` : ''}</span></h4>`;
+    let h = `<div class="sec"><h4>🛒 ${esc(sh.title || '商店')}　<span class="dim">硬幣 ${sh.coins != null ? sh.coins : '?'}${sh.cap ? `、背包 ${sh.used != null ? sh.used : "?"}/${sh.cap} 格` : ''}</span></h4>`;
     h += `<div class="n dim">🎒 ${sh.invKnown ? esc(invText(S.inv)) : '還沒讀到背包（不知道身上裝備，裝備類先給中間分數）；🤖 開著時會自動開背包看'}</div>`;
     if (sh.note) h += `<div class="n bad">${esc(sh.note)}</div>`;
     const planIds = sh.plan.map(p => p.name);
@@ -1164,11 +1223,14 @@
   }
 
   // 升級偵測：隊伍卡「名字 Lv2（你）」的等級變大（連續兩次讀到同一個數字才算，免得 OCR 讀錯）
-  let levelUpPending = false, lvSeen = 0, lvCand = 0, lvCandN = 0;
+  let levelUpPending = false, lvSeen = 0, lvCand = 0, lvCandN = 0, starN = 0;
   function checkLevel(party) {
     const l = (party || []).map(o => o.text).find(t => /[（(][^）)]{0,2}你/.test(t));
     const m = l && l.match(/[LlI1|][vVy]\s*(\d{1,2})[A-Za-z|!]{0,2}\s*[★☆*]?\s*[（(]/);
     if (!m) return;
+    // 「Lv2★」：還有升級點沒配（連續兩次讀到才算）
+    if (/[LlI1|][vVy]\s*\d{1,2}[A-Za-z|!]{0,2}\s*[★☆]/.test(l)) { if (++starN >= 2 && !levelUpPending) { levelUpPending = true; statTryAt = Math.min(statTryAt, Date.now() - 100000); } }
+    else starN = 0;
     const lv = Number(m[1]);
     if (lv === lvCand) lvCandN++; else { lvCand = lv; lvCandN = 1; }
     if (lvCandN < 2 || lv === lvSeen) return;
@@ -1183,14 +1245,24 @@
 
   // 隊伍卡上「（你）」的名字：連續兩次認到同一個才採用；換了角色就清掉舊的加值
   // 名字後面黏到的「Lv1」「Lv1l」「1v2★」之類（隊伍卡的等級）
-  const cleanName = n => { if (!n) return n; const c = n.replace(/[LlI1|][vVy]\d{1,2}[A-Za-z★☆*|!]{0,2}$/, ''); return c.length >= 2 ? c : n; };
+  // 「Lv2」也常讀成「L2」「l2」（少了 v）：接在中文字後面的才去掉
+  const cleanName = n => { if (!n) return n; const c = n.replace(/[LlI1|][vVy]\d{1,2}[A-Za-z★☆*|!]{0,2}$/, '').replace(/([㐀-鿿])[A-Za-z|]{0,2}\d{1,2}[A-Za-z★☆*|!]{0,2}$/, '$1').replace(/([㐀-鿿])[LlI|][vVyi]?$/, '$1'); return c.length >= 2 ? c : n; };
   function updateName(name) {
     name = cleanName(name);
     if (S.charName && cleanName(S.charName) !== S.charName) { S.charName = cleanName(S.charName); save(); }
-    if (!name || name === S.charName) return;
-    // 同一個名字的誤讀（差一個字，或後面多黏了「Lv1」之類的字）：留比較短的那個，不當成換角色
+    if (!name) return;
+    if (!/[㐀-鿿]/.test(name) && name.length < 4) return;   // 「v1」「Lv」這種是等級標記的碎片，不是名字
+    if (name === S.charName) { nameCand = null; nameCandN = 0; return; }   // 中間又認回原本的名字：不算「連續」
+    // 同一個名字的誤讀（差一個字，或後面多黏了「Lv1」之類的字）：後面多黏字才留比較短的那個，不當成換角色
+    // （前面少字是頭像把第一個字蓋掉了：「浣全法克」→「全法克」→「法克」，不能越削越短）
     if (S.charName && similarName(S.charName, name)) {
-      if (name.length < S.charName.length) {
+      nameCand = null; nameCandN = 0;
+      if (name.length < S.charName.length && S.charName.startsWith(name)) {
+        if (S.sheetFor === S.charName) S.sheetFor = name;
+        if (S.learnedFor === S.charName) S.learnedFor = name;
+        S.charName = name; save();
+      } else if (name.length > S.charName.length && name.endsWith(S.charName) && /^[㐀-鿿]+$/.test(name.slice(0, name.length - S.charName.length))) {
+        // 之前被削短了（「法克」），現在讀到完整的「浣全法克」：換回完整的
         if (S.sheetFor === S.charName) S.sheetFor = name;
         if (S.learnedFor === S.charName) S.learnedFor = name;
         S.charName = name; save();
@@ -1198,8 +1270,13 @@
       return;
     }
     // 還沒有名字就直接採用；要「換」名字（可能是換角色）才需要連續兩次認到同一個
-    if (S.charName && name !== nameCand) { nameCand = name; return; }
+    // 一局之中角色不會換人：已經讀過屬性時，要連續 4 次認到同一個新名字才算（換一局會在大廳清掉，不靠這裡）
+    if (S.charName) {
+      if (name !== nameCand) { nameCand = name; nameCandN = 1; return; }
+      if (++nameCandN < (S.sheet ? 4 : 2)) return;
+    }
     const sameChar = S.learnedFor && similarName(S.learnedFor, name);
+    try { const a = JSON.parse(host.dataset.nameChg || '[]'); a.push(new Date().toTimeString().slice(0, 8) + ' ' + S.charName + '→' + name + (sameChar ? '' : '（換角色）')); host.dataset.nameChg = JSON.stringify(a.slice(-8)); } catch (e) {}
     if (!sameChar) { S.learned = {}; S.sheet = null; S.sheetFor = ''; S.bought = {}; }
     S.charName = name; S.learnedFor = name;
     if (sameChar && S.sheet) S.sheetFor = name; // 同一個角色只是名字認法不同：不用重讀
@@ -1209,8 +1286,9 @@
     if (!a || !b) return false;
     a = cleanName(a); b = cleanName(b);
     if (a === b) return true;
-    if (Math.min(a.length, b.length) < 3) return false;
     const [s, l] = a.length <= b.length ? [a, b] : [b, a];
+    if (s.length >= 2 && l.length - s.length <= 2 && l.endsWith(s)) return true;   // 前面被頭像蓋掉一兩個字
+    if (Math.min(a.length, b.length) < 3) return false;
     if (l.startsWith(s) && l.length - s.length <= 3) return true;
     return levenshtein(a, b) <= 1;
   }
@@ -1282,7 +1360,8 @@
   const QTE_KEY = { W: ['w', 'KeyW', 87], A: ['a', 'KeyA', 65], S: ['s', 'KeyS', 83], D: ['d', 'KeyD', 68],
     '↑': ['ArrowUp', 'ArrowUp', 38], '↓': ['ArrowDown', 'ArrowDown', 40], '←': ['ArrowLeft', 'ArrowLeft', 37], '→': ['ArrowRight', 'ArrowRight', 39] };
   const QTE_ARROW = { '↑': '↑', '⬆': '↑', '▲': '↑', '∧': '↑', '↓': '↓', '⬇': '↓', '▼': '↓', '∨': '↓', '←': '←', '⬅': '←', '◀': '←', '<': '←', '→': '→', '➡': '→', '▶': '→', '>': '→' };
-  const QTE_HINT = /QTE|快按|快點按|按下|依序|連打|連按|快速反應|來不及|快躲|閃避！|倒數/i;
+  let qteHintSig = '', qteHintAt = 0;
+  const QTE_HINT = /QTE|照順序按|要立刻反應|快按|快點按|按下|依序|連打|連按|快速反應|反應過來|來不及|快躲|閃避！|倒數|⚠|快[！!]|快跑|要裂|要塌|要倒/i;
   let qteLog = [], qteSig = '', qteAt = 0, qteScanAt = 0, peekSkips = 0;
   function qteSeq(text) {
     const t = String(text || '').replace(/[\s,，、|·.。:：\[\]【】()（）「」]/g, '');
@@ -1312,12 +1391,46 @@
     }
     return null;
   }
-  async function qteScan(bmp, lay) {
+  async function qteScan(bmp, lay, why) {
     qteScanAt = Date.now();
     const ls = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.05, x1: 0.95, y0: 0.08, y1: 0.92 }, { base: chrome.runtime.getURL(''), maxLines: 30 });
     const f = qteFind(ls);
     if (!f) { qteLog.push('沒找到按鍵：' + ls.map(l => l.text).join('｜').slice(0, 240)); if (qteLog.length > 20) qteLog.shift(); }
     return f;
+  }
+  // 「照順序按！」：畫面中間一排方格（目前那格是黃色），格子裡是大箭頭或 WASD。箭頭是圖、文字辨識讀不出來，
+  // 所以直接看像素（lib/preprocess.js 的 qteTiles）找方格和箭頭方向；看起來像字母的格子再用文字辨識讀。格數不限。
+  let qteImgAt = 0;
+  async function qteFromImage(bmp, lay) {
+    qteImgAt = Date.now();
+    const C = lay.canvas, k = bmp.width / innerWidth;
+    const R = { x0: 0.18, x1: 0.82, y0: 0.22, y1: 0.78 };
+    const sx = Math.max(0, Math.round((C.x + R.x0 * C.w) * k)), sy = Math.max(0, Math.round((C.y + R.y0 * C.h) * k));
+    const sw = Math.min(bmp.width - sx, Math.round((R.x1 - R.x0) * C.w * k)), sh = Math.min(bmp.height - sy, Math.round((R.y1 - R.y0) * C.h * k));
+    if (sw < 50 || sh < 50) return null;
+    const f = Math.min(1, 720 / sw), w = Math.round(sw * f), h = Math.round(sh * f);
+    const cv = new OffscreenCanvas(w, h), cx = cv.getContext('2d', { willReadFrequently: true });
+    cx.drawImage(bmp, sx, sy, sw, sh, 0, 0, w, h);
+    const r = globalThis.HulinPre.qteTiles(cx.getImageData(0, 0, w, h));
+    if (!r || r.start < 0) return null;
+    const todo = r.tiles.slice(r.start);
+    // 方格座標 → 遊戲畫面的比例（給文字辨識讀字母用）
+    const frac = t => ({ x0: R.x0 + (t.x0 / w) * (R.x1 - R.x0), x1: R.x0 + (t.x1 / w) * (R.x1 - R.x0), y0: R.y0 + (t.y0 / h) * (R.y1 - R.y0), y1: R.y0 + (t.y1 / h) * (R.y1 - R.y0) });
+    const seq = [];
+    for (const t of todo) {
+      if (t.key) { seq.push(t.key); continue; }
+      let got = null;
+      try {
+        const ls = await globalThis.HulinOcr.ocrRegion(bmp, lay, frac(t), { base: chrome.runtime.getURL(''), maxLines: 2 });
+        const txt = ls.map(l => l.text).join('').replace(/\s/g, '');
+        const u = txt.toUpperCase();
+        got = /^[WASD]$/.test(u) ? u : QTE_ARROW[txt] || (u.length === 1 && 'WASD'.includes(u) ? u : null);
+        if (!got) qteLog.push(`方格讀不出來：「${txt}」`);
+      } catch (e) {}
+      if (!got) { if (qteLog.length > 20) qteLog.shift(); return null; }   // 有一格不確定就不按（按錯一樣失敗）
+      seq.push(got);
+    }
+    return seq.length ? { seq, text: `方格 ${r.tiles.length} 格，從第 ${r.start + 1} 格` } : null;
   }
   async function qteFire(f, src) {
     const sig = f.seq.join('');
@@ -1330,6 +1443,7 @@
     }
     qteLog.push(`${new Date().toLocaleTimeString('zh-TW', { hour12: false })} ${src}：按了 ${f.seq.join(' ')}（讀到「${f.text}」）`);
     if (qteLog.length > 20) qteLog.shift();
+    try { host.dataset.qte = JSON.stringify({ t: Date.now(), src, seq: f.seq, text: f.text }); } catch (e) {}
     logEvent('qte', f.seq.join(' '));
     showPlay(`⌨ QTE：按了 ${f.seq.join(' ')}`);
     setTimeout(() => { if (/^⌨ QTE/.test(playMsg)) showPlay(''); }, 5000);
@@ -1401,58 +1515,86 @@
 
   // ---------- 升級：開背包加一點屬性 ----------
   // 升級的加點畫面還沒實際看過：照常理在背包的屬性區找「＋」（同一列數字右邊的加號，或寫著剩幾點的那一行），找不到就不點、請使用者截圖。
-  let statSpentLv = -1, statLog = [];
+  let statTryAt = 0, statLog = [];
+  // 背包右上角的「升級點 N　還沒到 5 的屬性 1 點 +1；已經 5 以上的要 2 點」：
+  //   力量 1　敏捷 4　體質 0　[力量+1][敏捷+1][體質+1]
+  //   感知 4　智力 4　魅力 0　[感知+1][智力+1][魅力+1]
+  // 讀出剩幾點、每項原始數值，照流派挑一項點它的「X+1」；點數夠就連點（最多 4 次）
+  const STAT6 = ['力量', '敏捷', '體質', '感知', '智力', '魅力'];
+  function readStatAlloc(ls, bls) {
+    const all = ls.map(l => l.text).join(' ');
+    const pm = all.match(/升級[點黑]\s*(\d+)/);
+    const raw = {};
+    for (const a of STAT6) { const m = all.match(new RegExp(a + '\\s*(\\d+)(?![\\d+＋])')); if (m) raw[a] = Number(m[1]); }
+    // 按鈕位置優先用「只讀按鈕區」那一次的結果（整行「力量 1 敏捷 4 體質 0　力量+1 敏捷+1 體質+1」中間空隙很大，按字數推算會歪）
+    const btn = a => { const re = new RegExp(a + '\\s*[+＋]\\s*1'); const l = (bls || []).find(x => re.test(x.text)) || ls.find(x => re.test(x.text)); return l ? { x: wordX(l, re), y: l.y } : null; };
+    return { pts: pm ? Number(pm[1]) : 0, raw, btn };
+  }
   async function spendStatPoint(manual) {
     if (busy) { await sleep(300); if (busy) return; }
     busy = true;
     cancelPending();
     const H = globalThis.HulinShop, O = globalThis.HulinOcr, base = chrome.runtime.getURL('');
-    const want = H.nextStatPoint(S.sheet, statKey());
-    const nk = t => String(t || '').replace(/[^\u3400-\u9fffA-Za-z0-9+＋]/g, '');
-    let done = false, opened = false, info = '';
+    const B = H.BUILDS[statKey()] || H.BUILDS.solo;
+    let opened = false, info = '', spent = [], noPts = false, short = '', lastClick = null, misses = 0;
     try {
-      showPlay(`⬆ 加屬性點：打開背包，加「${want}」…`);
+      showPlay(`⬆ 加屬性點：打開背包…`);
       await gameKey('b', 'KeyB', 66);
-      await sleep(700);
+      await sleep(800);
+      // 背包會記住上次捲到哪：先捲回最上面（升級點在右邊欄的最上方）
+      { const lay = layout(); await gameScroll(lay.canvas.x + 0.65 * lay.canvas.w, lay.canvas.y + 0.6 * lay.canvas.h, -40); await sleep(350); }
       await withPanelHidden(async () => {
-        for (let attempt = 0; attempt < 3 && !done; attempt++) {
+        for (let attempt = 0; attempt < 6 && spent.length < 4; attempt++) {
           if (attempt) await sleep(600);
           const bmp = await captureBitmap(true);
           if (!bmp) continue;
+          let ls, bls = [];
           try {
-            const lay = layout();
-            const reg = O.findSheetRegion(bmp, lay);
-            if (!reg) continue;
-            opened = true;
-            // 屬性區往右、往上下多讀一點：加號在數字右邊，「剩 N 點」可能在標題旁邊或屬性區下面
-            const area = { x0: reg.x0, x1: Math.min(0.62, reg.x1 + (reg.x1 - reg.x0) * 0.6), y0: Math.max(0, reg.y0 - 0.05), y1: Math.min(1, reg.y1 + 0.08) };
-            const ls = await O.ocrRegion(bmp, lay, area, { base, maxLines: 30 });
-            info = ls.map(l => l.text).join('｜').slice(0, 200);
-            const row = ls.find(l => nk(l.text).includes(want)) || ls.find(l => nk(l.text).startsWith(want[0]) && /\d/.test(l.text));
-            if (!row) continue;
-            const h = Math.max(8, (row.yb || row.y + 8) - (row.yt || row.y - 8));
-            // 同一列另外一個只有「＋」的格子，或這一列最後面是「＋」（後面沒有數字，不是「2 +1=3」的加成）
-            const lone = ls.find(l => l !== row && /^[+＋]$/.test(l.text.trim()) && Math.abs(l.y - row.y) < h);
-            const tail = /[+＋]\s*$/.test(row.text.trim());
-            if (!lone && !tail) continue;
-            const x = lone ? lone.x : row.xr - h * 0.5;
-            await gameClick(x, row.y);
-            statLog.push(`${new Date().toLocaleTimeString('zh-TW', { hour12: false })} ${want}：點 (${Math.round(x)},${row.y})`);
-            await sleep(600);
-            done = true;
+            ls = await O.ocrRegion(bmp, layout(), { x0: 0.37, x1: 0.93, y0: 0.12, y1: 0.48 }, { base, maxLines: 20 });
+            if (/升級[點黑]/.test(ls.map(l => l.text).join(' '))) bls = await O.ocrRegion(bmp, layout(), { x0: 0.72, x1: 0.93, y0: 0.12, y1: 0.48 }, { base, maxLines: 12 });
           } finally { bmp.close(); }
+          info = ls.map(l => l.text).join('｜').slice(0, 200);
+          if (/背包|身上的裝備|硬幣|升級/.test(info)) opened = true;
+          const st = readStatAlloc(ls, bls);
+          // 上一次點的有沒有生效：升級點要變少才算（以前沒確認，同一顆點了 4 次都說「已加」）
+          if (lastClick) {
+            if (st.pts < lastClick.pts) { spent.push(lastClick.want); if (S.sheet && S.sheet[lastClick.want] != null) S.sheet[lastClick.want] += 1; misses = 0; }
+            else if (++misses >= 2) { short = `點了「${lastClick.want}+1」兩次，升級點都沒變（可能事件進行中不能配點，或沒點到按鈕）`; lastClick = null; break; }
+            lastClick = null;
+          }
+          if (!st.pts) { if (opened) { noPts = true; break; } continue; }
+          // 照流派的順序挑：先 nextStatPoint，點數不夠（5 以上要 2 點）就換下一個還沒到 5 的
+          const sheet = Object.assign({}, S.sheet || {}, st.raw);
+          const first = H.nextStatPoint(sheet, statKey());
+          const cost = a => (st.raw[a] != null && st.raw[a] >= 5 ? 2 : 1);
+          const order = [first].concat(B.stats.filter(a => a !== first));
+          const want = order.find(a => cost(a) <= st.pts && st.btn(a));
+          if (!want) { short = `剩 ${st.pts} 點，「${first}」要 ${cost(first)} 點`; break; }
+          const b = st.btn(want);
+          await gameClick(b.x, b.y);
+          statLog.push(`${new Date().toLocaleTimeString('zh-TW', { hour12: false })} ${want}（剩 ${st.pts} 點）：點 (${Math.round(b.x)},${Math.round(b.y)})`);
+          lastClick = { want, pts: st.pts };
+          await sleep(700);
         }
       });
       if (opened) { await gameKey('b', 'KeyB', 66); await sleep(500); }
-      if (done) {
-        if (S.sheet) { S.sheet[want] = (S.sheet[want] || 0) + 1; save(); }
-        levelUpPending = false;
-        logEvent('stat', want);
-        showPlay(`⬆ 已加一點「${want}」（${H.BUILDS[statKey()].name}：${H.BUILDS[statKey()].stats.join('→')}）`);
+      if (spent.length || noPts) levelUpPending = false;
+      if (spent.length) {
+        save();
+        logEvent('stat', spent.join('、'));
+        showPlay(`⬆ 已加屬性點：${spent.join('、')}（${B.name}：${B.stats.join('→')}）`);
         setTimeout(() => { if (/^⬆ 已加/.test(playMsg)) showPlay(''); }, 6000);
+      } else if (noPts) {
+        showPlay(''); statLog.push('沒有升級點');
+      } else if (short) {
+        // 點了沒生效（多半是事件進行中）：2 分鐘後再試；點數不夠：等下一級
+        const clickFail = /兩次/.test(short);
+        if (!clickFail) levelUpPending = false;
+        statLog.push(short);
+        showPlay(`⬆ ${short}，${clickFail ? '等一下再試' : '等下一級再加'}`);
       } else {
         statLog.push('找不到：' + info);
-        showPlay(opened ? `⬆ 背包裡找不到加屬性點的「＋」，這次先不點。請自己加「${want}」，並在背包開著時截圖給我，我照畫面修正。` : '⬆ 背包沒有打開，這次先不加點。');
+        showPlay(opened ? `⬆ 背包裡找不到「X+1」的加點按鈕，這次先不點。請自己加，並在背包開著時截圖給我。` : '⬆ 背包沒有打開，這次先不加點。');
       }
     } catch (e) {
       showPlay('⬆ 加屬性點失敗：' + String((e && e.message) || e));
@@ -1476,16 +1618,19 @@
         if (attempt) await sleep(600);
         const bmp = await captureBitmap(true); // 面板先藏起來，免得蓋到背包
         if (!bmp) { if (needGrant) break; continue; }   // 截圖暫時失敗（例如每秒次數上限）：等一下再試，不要整個放棄
-        let ls;
+        let ls, reg = null;
         try {
           const lay = layout();
-          const reg = globalThis.HulinOcr.findSheetRegion(bmp, lay);
+          reg = globalThis.HulinOcr.findSheetRegion(bmp, lay);
           if (reg) opened = true;
           else if (attempt < 3) continue;
           ls = await globalThis.HulinOcr.readSheet(bmp, lay, reg || REG.DEFAULT.sheet, { base: chrome.runtime.getURL('') });
+          // 除錯：最後一次還是讀不到，把這張截圖留在頁面上（document.getElementById('hulin-helper-host').dataset.dbgShot）
+          if (attempt === 3 && !Adv.parseSheet(ls)) await keepDebugShot(bmp);
         } finally { bmp.close(); }
         if (ls.some(l => /背包|裝備|經驗|等級|攻擊|先攻|防禦|屬性/.test(l.text))) opened = true;
         rows = Adv.parseSheet(ls);
+        try { host.dataset.sheet = JSON.stringify({ t: Date.now(), attempt, reg: !!reg, lines: ls.map(l => l.squares + '|' + l.text), ok: !!rows }); } catch (e) {}
       }
       // 背包開著：順便讀身上的裝備和背包裡的東西（商店優先度要用）
       if (opened && globalThis.HulinShop && globalThis.HulinShop.ready) {
@@ -1510,6 +1655,15 @@
     } finally { busy = false; }
     if (rows && lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
     if (manual || rows) analyzeNow(true);
+  }
+
+  async function keepDebugShot(bmp) {
+    try {
+      const c = new OffscreenCanvas(bmp.width, bmp.height);
+      c.getContext('2d').drawImage(bmp, 0, 0);
+      const blob = await c.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
+      host.dataset.dbgShot = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
+    } catch (e) {}
   }
 
   // ---------- 讀背包內容（背包視窗已經打開時）----------
@@ -1576,7 +1730,7 @@
     let prevKey = '';
     // 掛機時：背包裡有能穿的裝備、而那個欄位空著 → 直接按那一列的「裝備」鍵（穿上後清單會變，從頭重讀）
     const canEquip = opts.equip !== false && S.autoPlay && S.autoBuy !== false;
-    const equipTried = new Set(), equipped = [];
+    const equipTried = new Set(), equipped = [], equipIds = [];
     let equipAgain = false;
     // 自動用道具：needs＝['heal','calm','food','water'] 裡還沒解決的；用掉一樣就從頭重讀（清單會變）
     const needs = Array.isArray(opts.use) ? opts.use.slice() : [];
@@ -1596,6 +1750,9 @@
           const ls = await O.ocrRegion(bmp, lay, { x0: c2.x0 + 0.105 * w, x1: c2.x0 + 0.81 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 3 });
           dbg.push(pass + ':' + Math.round(r.y0 * 1000) + '-' + Math.round(r.y1 * 1000) + ':' + ls.map(l => l.text).join('/'));
           if (ls.length < 2) continue;                 // 裝備列只有一行；物品列有名稱＋說明兩行
+          // 「身上的裝備」那幾列（「[右手] 撬開的鋼筋」＋說明、右邊是「卸下」）也是兩行：不是背包裡的東西，跳過
+          // （以前當成背包物品，又以為右手空著，點了「穿上」的位置＝「卸下」，把手上的武器卸掉了）
+          if (/^\s*.{0,3}?[\[［【]\s*[㐀-鿿]{2}\s*[\]］】]|^\s*.{0,3}?[㐀-鿿][\]］】]/.test(ls[0].text) || /卸下/.test(ls.map(l => l.text).join(' '))) continue;
           const raw = ls[0].text.replace(/\s+(消耗品|工具|道具|武器|彈藥|頭部|身體|腳部|飾品|背包|手套|斗篷|腰間).*$/, '').trim();
           const desc = ls.slice(1).map(l => l.text).join(' ');
           texts.push(raw);
@@ -1606,6 +1763,8 @@
           const f = nm.id ? nm : H.findItem(raw, 0.5, desc);
           dbg.push('  → ' + (nm.text || '') + ' = ' + (f ? f.name : '？'));
           if (!f) continue;
+          // 裝備列被裁掉「[飾」只剩「品壓乾的藍花」：開頭是欄位名的第二個字、而且這件正穿在身上 → 是裝備列，不是背包裡的
+          if (Object.values(inv.equip || {}).includes(f.id) && /^[^㐀-鿿]{0,3}[手部體品包套篷間]\s*[\]］】]?/.test(ls[0].text) && !ls[0].text.replace(/^[^㐀-鿿]+/, '').startsWith(f.name)) { dbg.push('  （裝備列，跳過）'); continue; }
           const name = raw;
           const n = Number((name.match(/[x×X]\s*(\d+)/) || [])[1] || 1);
           const xi = H.item(f.id);
@@ -1614,7 +1773,7 @@
             useTried.add(f.id);
             const bl = await O.ocrRegion(bmp, lay, { x0: c2.x0 + 0.76 * w, x1: c2.x0 + 0.92 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 1, targetWidth: 200 });
             // 消耗品右邊是「吃／喝／使用」和「丟掉」；第一顆鍵的位置跟裝備的「穿上」一樣
-            const b = bl.find(l => /吃|喝|使|用|服|食/.test(l.text) && !/丟/.test(l.text));
+            const b = bl.find(l => /吃|喝|使|用|服|食/.test(l.text) && !/丟|卸/.test(l.text));
             dbg.push('  使用鍵？' + bl.map(l => l.text).join('/'));
             if (b) {
               await gameClick(C.x + (c2.x0 + 0.86 * w) * C.w, b.y);
@@ -1629,15 +1788,22 @@
           const key = up ? up.slot : null;
           if (key) {
             equipTried.add(f.id);
-            const bl = await O.ocrRegion(bmp, lay, { x0: c2.x0 + 0.76 * w, x1: c2.x0 + 0.92 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 1, targetWidth: 200 });
-            // 裝備類物品右邊只有「穿上」和「丟掉」兩顆鍵；小字常讀錯（「穿上」→「還」），只要不是別的鍵就點固定位置
-            const b = bl.find(l => l.text.trim() && !/丟|使用|喝|吃/.test(l.text));
-            dbg.push('  裝備鍵？' + bl.map(l => l.text).join('/'));
+            const isW = H.item(f.id) && H.item(f.id).slot === 3;
+            const bl = await O.ocrRegion(bmp, lay, { x0: c2.x0 + (isW ? 0.66 : 0.76) * w, x1: c2.x0 + 0.92 * w, y0: r.y0, y1: r.y1 }, { base, maxLines: 2, targetWidth: 260 });
+            // 裝備類右邊是「穿上」「丟掉」；武器是「右手」「左手」「丟掉」。看到「卸下」＝已經穿著，不要點
+            // 武器：點讀到的「右手」；其他：讀到「穿上」就點它，小字讀錯（「穿上」→「還」）時才點固定位置
+            const txt = bl.map(l => l.text).join(' ');
+            const named = bl.find(l => (isW ? /右/ : /穿|戴|裝/).test(l.text) && !/卸|丟/.test(l.text));
+            const b = /卸/.test(txt) ? null : named || (!isW && bl.find(l => l.text.trim() && !/丟|使用|喝|吃|卸|左手|右手/.test(l.text)));
+            dbg.push('  裝備鍵？' + txt);
             if (b) {
-              await gameClick(C.x + (c2.x0 + 0.86 * w) * C.w, b.y);
+              // 「右手 左手」常被讀成同一行：點「右」那個字的位置（點整行的中間會落在兩顆鍵之間）
+              await gameClick(named ? wordX(named, isW ? /右手?/ : /穿上?|戴上?|裝上?/) : C.x + (c2.x0 + 0.86 * w) * C.w, b.y);
               await sleep(700);
+              const label = itemName(f.id) + (up.why && up.why !== '空著' ? `（${up.why}）` : '');
+              equipIds.push({ id: f.id, key, prev: inv.equip[key] || null, n, label });
               inv.equip[key] = f.id;
-              equipped.push(itemName(f.id) + (up.why && up.why !== '空著' ? `（${up.why}）` : ''));
+              equipped.push(label);
               equipAgain = true;
               break;
             }
@@ -1672,12 +1838,30 @@
       prevKey = k;
     }
     await gameScroll(cx, cy, -40);
-    if (equipped.length) { inv.equipped = equipped; showPlay('🎒 穿上了：' + equipped.join('、')); }
-    if (used.length) inv.used = used;
+    // 確認真的穿上了：點完會重讀一次清單，東西還在背包裡（數量沒少）＝沒穿上（例如事件進行中不能整理背包、點歪了）
+    const eqFail = [];
+    for (const e of equipIds) {
+      if ((bag[e.id] || 0) < e.n) continue;
+      inv.equip[e.key] = e.prev;
+      equipped.splice(equipped.indexOf(e.label), 1);
+      eqFail.push(itemName(e.id));
+    }
+    if (eqFail.length) {
+      inv.equipFail = eqFail;
+      equipFails++;
+      dbg.push('沒穿上：' + eqFail.join('、'));
+      // 等一下（多半是事件結束後）再試，最多試 3 輪
+      if (equipFails < 3) setTimeout(() => { equipPending = true; }, 90000);
+    } else if (equipIds.length) equipFails = 0;
+    // 穿上了東西：最上面讀到的「N/M 格」已經不準（少了那幾格，換背包連上限都變了），先當成不知道，下次讀背包再更新
+    // （曾經穿上登山背包後還以為 11/11 滿了，「整理背包」把杏仁水和能量棒吃掉）
+    if (equipped.length) { inv.equipped = equipped; inv.used = null; inv.cap = null; showPlay('🎒 穿上了：' + equipped.join('、')); }
+    if (used.length) { inv.usedItems = used; if (inv.used != null) inv.used = Math.max(0, inv.used - used.length); }   // inv.used 是「用了幾格」，不要拿來放吃掉的道具（以前會蓋掉格數）
     if (dropped.length) inv.dropped = dropped;
     inv.bag = bag;
     inv.rowsAt = rowsAt;
     lastInvDebug = dbg;
+    try { document.getElementById('hulin-helper-host').dataset.inv = JSON.stringify({ t: Date.now(), equip: inv.equip, ok: equipped, fail: inv.equipFail || [], dbg: dbg.slice(-25) }); } catch (e) {}
     return inv;
   }
 
@@ -1706,7 +1890,7 @@
     showPlay(`🎒 ${why}：${[pl.use.length ? '用掉 ' + pl.use.map(itemName).join('、') : '', pl.drop.length ? '丟掉 ' + pl.drop.map(itemName).join('、') : ''].filter(Boolean).join('；')}`);
     const inv = await readInvNow(why, { use: pl.needs, useIds: pl.use, drop: pl.drop });
     if (inv) {
-      const msg = [(inv.used || []).length ? '用了 ' + inv.used.join('、') : '', (inv.dropped || []).length ? '丟了 ' + inv.dropped.join('、') : ''].filter(Boolean).join('；');
+      const msg = [(inv.usedItems || []).length ? "用了 " + inv.usedItems.join('、') : '', (inv.dropped || []).length ? '丟了 ' + inv.dropped.join('、') : ''].filter(Boolean).join('；');
       if (msg) { showPlay('🎒 整理背包：' + msg); logEvent('use', '整理背包 → ' + msg); }
       else if (pl.drop.length) showPlay('🎒 整理背包：找不到「丟掉」鍵，這次沒丟（請截圖背包畫面給我）');
     }
@@ -1733,6 +1917,7 @@
         if (bmp) { try { open = !!globalThis.HulinOcr.findSheetRegion(bmp, layout()); } finally { bmp.close(); } }
       }
       if (open) { await gameKey('b', 'KeyB', 66); await sleep(600); }
+      vitals = null; needN = 0;   // 背包蓋住隊伍卡時量到的不算
       if (inv) { storeInv(inv); if (inv.dropped && S.inv && S.inv.used != null) { S.inv.used = Math.max(0, S.inv.used - inv.dropped.length); save(); } }
       else showPlay('🎒 讀不到背包內容' + (open ? '（背包已關上）' : '（背包可能沒打開）'));
     } catch (e) {
@@ -1757,12 +1942,12 @@
   }
   function storeInv(inv) {
     const keep = Object.assign({}, inv);
-    delete keep.rowsAt; delete keep.equipped; delete keep.used;
+    delete keep.rowsAt; delete keep.equipped; delete keep.usedItems;
     noteInv(S.inv && (S.invFor === (S.charName || '') || similarName(S.invFor, S.charName)) ? S.inv : null, keep);
     if (S.invFor !== (S.charName || '') && !similarName(S.invFor, S.charName)) S.modsDone = {};   // 換角色：強化紀錄重來
     S.inv = keep; S.invAt = Date.now(); S.invFor = S.charName || '';
     save();
-    showPlay('🎒 ' + (inv.equipped ? '穿上了 ' + inv.equipped.join('、') + '。' : '') + '背包：' + invText(keep));
+    showPlay('🎒 ' + (inv.equipped ? '穿上了 ' + inv.equipped.join('、') + '。' : '') + (inv.equipFail ? '⚠ 沒穿上 ' + inv.equipFail.join('、') + '（可能事件進行中，等一下再試）。' : '') + '背包：' + invText(keep));
     setTimeout(() => { if (/^🎒 (穿上了|背包：)/.test(playMsg)) showPlay(''); }, 6000);
   }
   const itemName = id => { const x = globalThis.HulinShop && globalThis.HulinShop.ready ? globalThis.HulinShop.item(id) : null; return x ? x.n : String(id).replace(/^\?/, ''); };
@@ -1772,7 +1957,7 @@
     const empty = eq.filter(([, v]) => v === null).map(([k]) => k.replace('2', ''));
     const worn = eq.filter(([, v]) => v).map(([k, v]) => `${k.replace('2', '')} ${itemName(v)}`);
     const bag = Object.entries(inv.bag || {}).map(([id, n]) => itemName(id) + (n > 1 ? '×' + n : ''));
-    return [inv.coins != null ? `硬幣 ${inv.coins}` : '', inv.cap ? `背包 ${inv.used}/${inv.cap} 格` : '',
+    return [inv.coins != null ? `硬幣 ${inv.coins}` : '', inv.cap ? `背包 ${inv.used != null ? inv.used : "?"}/${inv.cap} 格` : '',
       worn.length ? '穿著：' + worn.join('、') : '', empty.length ? '空欄位：' + empty.join('、') : '',
       bag.length ? '背包裡：' + bag.join('、') : '背包裡：（沒有）'].filter(Boolean).join('；');
   }
@@ -1960,6 +2145,34 @@
     } finally { busy = false; }
   }
 
+  // 主選單：按鈕那一列另外讀（「接著上次中斷的冒險」在主要讀取範圍的右邊緣，常被切掉）。
+  // 三顆按鈕（一個人冒險／開房間／接著上次中斷的冒險）會被讀成同一行，按字數推算位置會被按鈕間的空隙帶歪（曾點到「開房間」），
+  // 所以左右兩顆分開讀：選單面板固定寬、置中，兩顆按鈕大約在畫面中心往左、往右 100～300 px
+  let menuAt = 0;
+  async function menuStep() {
+    if (busy || Date.now() - menuAt < 6000) return;
+    menuAt = Date.now();
+    busy = true;
+    try {
+      const lay = layout(), base = chrome.runtime.getURL(''), C = lay.canvas;
+      const fx = px => Math.min(1, Math.max(0, px / C.w + 0.5));
+      const right = { x0: fx(95), x1: fx(310), y0: 0.4, y1: 0.58 }, left = { x0: fx(-310), x1: fx(-95), y0: 0.4, y1: 0.58 };
+      const bmp = await captureBitmap(panelCovers([{ x0: left.x0, x1: right.x1, y0: 0.4, y1: 0.58 }]));
+      if (!bmp) return;
+      let rl, ll;
+      try {
+        rl = await globalThis.HulinOcr.ocrRegion(bmp, lay, right, { base, maxLines: 3 });
+        ll = await globalThis.HulinOcr.ocrRegion(bmp, lay, left, { base, maxLines: 3 });
+      } finally { bmp.close(); }
+      const resume = rl.find(l => /接著|接者|上次|中斷/.test(l.text));
+      const solo = ll.find(l => /一個人|個人冒|人冒險/.test(l.text));
+      const cxOf = R => C.x + (R.x0 + R.x1) / 2 * C.w;
+      if (resume) { showPlay('🤖 主選單：接著上次中斷的冒險'); await gameClick(cxOf(right), resume.y); }
+      else if (solo) { showPlay('🤖 主選單：一個人冒險'); await gameClick(cxOf(left), solo.y); }
+      else showPlay('🤖 主選單：找不到「一個人冒險」');
+    } finally { busy = false; }
+  }
+
   // 大廳（建角色畫面）：開局裝備挑完後按「準備好了」，上面變成「開始冒險 (1/1)」就按它
   let lobbyAt = 0, readyAt = 0;
   async function lobbyStep() {
@@ -1981,12 +2194,25 @@
         return;
       }
       // 按過「準備好了」20 秒內不再按（再按可能變成取消準備）
-      const ml = (lastRaw && lastRaw.main || []).find(l => /準備好了|備好了/.test(l.text));
+      const isReady = l => /準備好了|備好了/.test(l.text) && !/已經準備好了|等其他人/.test(l.text);
+      let ml = (lastRaw && lastRaw.main || []).find(isReady);
+      // 主畫面那次辨識偶爾漏掉最下面那排按鈕（換頭貼／記憶商店／準備好了）：只讀那一排再找一次
+      if (!ml && tl && Date.now() - readyAt > 20000) {
+        const R = { x0: 0.33, x1: 0.64, y0: 0.89, y1: 0.99 };
+        const b2 = await captureBitmap(panelCovers([R]));
+        if (b2) {
+          try {
+            ml = (await globalThis.HulinOcr.ocrRegion(b2, lay, R, { base, maxLines: 2 })).find(isReady);
+            if (!ml && !host.dataset.dbgShot) await keepDebugShot(b2);
+          } finally { b2.close(); }
+        }
+      }
       if (ml && Date.now() - readyAt > 20000) {
         readyAt = Date.now();
         showPlay('🤖 已按「準備好了」');
         await gameClick(wordX(ml, /準備好了|備好了/), ml.y);
       } else if (!ml && !tl) showPlay('🤖 在大廳，找不到「準備好了」／「開始冒險」');
+      try { host.dataset.lobbyStep = JSON.stringify({ t: Date.now(), tl: tl && tl.text, ml: ml && ml.text, readyAgo: Date.now() - readyAt }); } catch (e) {}
     } finally { busy = false; }
   }
   async function closeGearPicker() {
@@ -2111,6 +2337,8 @@
     if (r.kind === 'choice') o = opts[r.best >= 0 ? r.best : (r.top != null ? r.top : 0)];
     else if (r.kind === 'vote') o = opts[r.best >= 0 ? r.best : 0];
     else if (r.kind === 'combat') {
+      // 「逃跑」被擠到選項框下面：在最後一列上往下捲（捲完重新讀畫面）
+      if (r.combat && r.combat.needScroll && rows.length) { const last = rows[rows.length - 1]; if (last.y != null) return { x: last.x, y: last.y, title: '往下捲找「逃跑」', scroll: 10 }; }
       let i = r.best;
       if (i < 0) i = opts.findIndex(x => x.ctype === 'attack');
       if (i < 0) i = opts.findIndex(x => /^攻擊/.test(x.title));
@@ -2118,7 +2346,14 @@
       if (i < 0) i = opts.findIndex(x => x.ctype !== 'noise');
       o = i >= 0 ? opts[i] : null;
       if (!o) why = '戰鬥選單讀不到可以點的行動';
-    } else if (r.kind === 'continue') o = rows.find(x => /續/.test(x.title.slice(0, 3))) || rows[rows.length - 1];
+    } else if (r.kind === 'continue') {
+      o = rows.find(x => /續/.test(x.title.slice(0, 3))) || rows[rows.length - 1];
+      // 「看完之後按「繼續」」讀到了、底下的「繼續」鍵沒讀到字（畫面閃紅光、按鈕太暗）：點標題正下方那一列
+      if (!o && r.headAt && r.headAt.yb != null) {
+        const lh = Math.max(12, r.headAt.yb - r.headAt.yt);
+        return { x: (r.headAt.xl != null ? r.headAt.xl : r.headAt.x) + lh * 2, y: r.headAt.yb + lh * 1.9, title: '繼續（照位置點）' };
+      }
+    }
     else if (r.kind === 'shop') {
       const sh = r.shop;
       if (sh && sh.cards.length) {
@@ -2135,6 +2370,8 @@
       if (!o) why = why || '商店請自己決定要買什麼';
     }
     else why = '看不到選項';
+    // 灰掉的「——已經做過了」不點，換別的
+    if (o && o.done) { o = opts.find(x => !x.done) || null; if (!o) why = '選項都已經做過了'; }
     if (!o) return { why: why || '找不到可以點的選項' };
     if (o.y == null) return { why: '不知道選項的位置' };
     return { x: o.x, y: o.y, title: o.title, ctype: r.kind === 'combat' ? o.ctype : null, skill: r.kind === 'combat' && o.ctype === 'skill' && o.skill ? o.skill.key : null };
@@ -2165,6 +2402,14 @@
       if (!S.autoPlay || !p || !lastRes || sigOf(lastRes) !== p.sig) return; // 畫面已經變了
       if (lastClickSig !== null || !clickRetried) clickRetried = false;
       lastClickSig = p.sig; lastClickAt = Date.now();
+      if (p.t.scroll) {
+        fleeScrollAt = Date.now();
+        showPlay(`🤖 ${p.t.title}`);
+        await gameScroll(p.t.x, p.t.y, p.t.scroll);
+        lastClickSig = null;
+        setTimeout(() => analyzeNow(true), 500);
+        return;
+      }
       showPlay(`🤖 已點：${p.t.title}`);
       logEvent('pick', p.t.title);
       if (!['vote', 'continue', 'shop', 'unknown'].includes(lastRes.kind)) { const pi = lastRes.options.findIndex(o => o.title === p.t.title && (p.t.y == null || o.y === p.t.y)); logStep(pi); startObs(pi); }
@@ -2189,7 +2434,7 @@
     if (checkDanger()) return;
     if (checkNeeds()) return;
     if (checkCraft()) return;
-    if (S.autoPlay && levelUpPending && statSpentLv !== lvSeen && lastRes && lastRes.kind === 'choice' && !busy) { statSpentLv = lvSeen; spendStatPoint(false).then(() => analyzeNow(true)); return; }
+    if (S.autoPlay && levelUpPending && Date.now() - statTryAt > 120000 && lastRes && lastRes.kind === 'choice' && !busy) { statTryAt = Date.now(); spendStatPoint(false).then(() => analyzeNow(true)); return; }
     const headText = lastRaw && Array.isArray(lastRaw.header) ? lastRaw.header.map(l => l.text).join(' ') : '';
     // 在遊戲裡：看得到選項／投票／戰鬥／繼續（大廳、商店、結算畫面不算）；標題的「Level N」只是輔助
     const playKinds = ['choice', 'vote', 'combat', 'continue'];
@@ -2206,6 +2451,7 @@
       if (sheetTries < 2 && sheetAutoAts.length < 2 && Date.now() - sheetFailAt > 120000) {
         sheetTries++;
         sheetAutoAts.push(Date.now());
+        try { host.dataset.sheetWhy = JSON.stringify({ t: Date.now(), name: S.charName, sheetFor: S.sheetFor, learnedFor: S.learnedFor, hasSheet: !!S.sheet }); } catch (e) {}
         readSheetNow(false);
         return;
       }
@@ -2255,8 +2501,11 @@
     const mainAll = lastRaw && Array.isArray(lastRaw.main) ? lastRaw.main.map(l => l.text).join(' ') : '';
     // （大廳的讀取範圍只看得到下半部：屬性、開局裝備、「準備好了」；開局裝備還有點數沒花完就先等它挑）
     const gearLeft = Number((mainAll.match(GEAR_LEFT) || [])[1] || 0);
+    if (/開局裝備/.test(mainAll)) try { host.dataset.lobby = JSON.stringify({ t: Date.now(), gearOpen, gearLeft, gearRounds, auto: S.autoPlay, loop: S.autoLoop, busy, main: layout().regions.main, n: (lastRaw.main || []).length, last: (lastRaw.main || []).slice(-2).map(l => l.text) }); } catch (e) {}
     if (S.autoPlay && S.autoLoop !== false && !gearOpen && /開局裝備/.test(mainAll) && /快速配點|永久能力|點數用完|記憶商店/.test(mainAll) &&
         !(gearLeft > 0 && S.autoBuy !== false && gearRounds < 2)) { lobbyStep(); return; }
+    // 主選單（重新整理遊戲頁、斷線之後）：有「接著上次中斷的冒險」就按它，沒有就「一個人冒險」
+    if (S.autoPlay && S.autoLoop !== false && lastRes && lastRes.kind === 'unknown' && /一個人冒險|個人冒險/.test(mainAll) && /開房間|房間代碼|公開房間/.test(mainAll)) { menuStep(); return; }
     // 「內容警告」對話框（原始版／簡化版，選過會記住）：蓋在選項上，不處理就一直點不到底下的選項 → 選「簡化版」
     // （按鈕字常讀錯：「原娩版　簡人版」；「簡化版」按鈕很寬，約在畫布寬 50%～74%，直接點 62%）
     const warnLine = S.autoPlay && lastRaw && Array.isArray(lastRaw.main) && lastRaw.main.find(l => /簡\S?版|\S化版/.test(l.text) || /原\S版.*\S{1,2}版/.test(l.text));
@@ -2308,10 +2557,11 @@
         let pk;
         let qf = null;
         try {
+          if (S.autoQte !== false && !gearOpen && !invOpen && Date.now() - qteImgAt > 400) qf = await qteFromImage(q, layout());
           pk = await globalThis.HulinOcr.process(q, layout(), { key: 'tab', peek: true });
           peekSkips = pk.skipped ? peekSkips + 1 : 0;
           // 遊戲中畫面一直在動 2～8 次（QTE 的倒數條會讓畫面一直變）：每 2 秒最多在這張圖上找一次按鍵
-          if (pk.skipped && S.autoQte !== false && peekSkips >= 2 && peekSkips <= 8 && Date.now() - qteScanAt > 2000 && lastRes && lastRes.kind !== 'shop' && !gearOpen)
+          if (!qf && pk.skipped && S.autoQte !== false && peekSkips >= 2 && peekSkips <= 8 && Date.now() - qteHintAt < 8000 && Date.now() - qteScanAt > 2000 && lastRes && lastRes.kind !== 'shop' && !gearOpen)
             qf = await qteScan(q, layout());
         } finally { q.close(); }
         if (qf) { await qteFire(qf, '畫面在動'); return; }
@@ -2337,8 +2587,17 @@
         // 商店（販賣機、收費亭…）：另外讀商品卡片
         const mt = resp.skipped ? '' : resp.main.map(l => l.text).join(' ');
         if (!resp.skipped && S.autoQte !== false) {
-          qteHit = qteFind(resp.main) || qteFind(resp.header);
-          if (!qteHit && QTE_HINT.test(mt + ' ' + (resp.header || []).map(l => l.text).join(' ')) && Date.now() - qteScanAt > 1500) qteHit = await qteScan(bmp, lay);
+          // 提示字只看最新的幾行＋標題；同一段提示最多掃 8 秒（「⚠ 快！」這種字 QTE 結束後還會留在劇情裡）
+          const tail = resp.main.slice(-4).map(l => l.text).join(' ') + ' ' + (resp.header || []).map(l => l.text).join(' ');
+          const hinted = QTE_HINT.test(tail) || /照順序按|要立刻反應/.test(mt) || Date.now() - qteHintAt < 8000;
+          // 只有文字（「AD」這種一行只有字母）不夠：主選單、載入畫面的雜字也會讀成這樣，曾經誤按。
+          // 要最近 8 秒看過 QTE 提示字才信；畫面上找到方格（像素）就直接信
+          const textHit = hinted ? qteFind(resp.main) || qteFind(resp.header) : null;
+          qteHit = textHit || await qteFromImage(bmp, lay);
+          if (!qteHit && QTE_HINT.test(tail)) {
+            if (tail !== qteHintSig) { qteHintSig = tail; qteHintAt = Date.now(); }
+            if (Date.now() - qteHintAt < 8000 && Date.now() - qteScanAt > 1500) qteHit = await qteScan(bmp, lay, 'hint');
+          }
         }
         if (/買好了|繼續探索|硬[幣弊]/.test(mt)) shopRead = await readShop(bmp, lay);
         // 合成畫面（清單每一列右邊都有「放上去」）：讀清單，分析頁改列出做得出來的組合
@@ -2358,8 +2617,26 @@
           const t = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.07, x1: 0.35, y0: 0.07, y1: 0.15 }, { base: chrome.runtime.getURL(''), maxLines: 1 });
           gearOpen = t.some(l => /開局|局裝/.test(l.text));
         }
+        // 背包視窗的標題「背包與裝備」也在左上角那個位置；主要文字讀不出選項時（背包蓋住了）每 5 秒看一次
+        bagTitle = false;
+        if (!resp.skipped && !shopRead && !gearOpen && S.autoPlay && !/[①②③④⑤]|輪到你|選擇行動/.test(mt) && Date.now() - bagProbeAt > 5000) {
+          bagProbeAt = Date.now();
+          const t = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: 0.07, x1: 0.35, y0: 0.07, y1: 0.15 }, { base: chrome.runtime.getURL(''), maxLines: 1 });
+          bagTitle = t.some(l => /背包與|與裝備|包與裝/.test(l.text));
+        }
         // 隊伍卡在某些視窗比例下頭像、名字、血條會黏成一行，逐行讀不出名字 → 整塊再讀一次
-        if (!resp.skipped && !Adv.detectName(resp.party) && (!S.charName || nameMiss++ % 10 === 0)) {
+        const dn0 = resp.skipped ? null : Adv.detectName(resp.party);
+        // 讀到的名字可疑（「法克wv」：中文後面黏著英文、只有兩個字以下）也重讀
+        const oddName = dn0 && (/[㐀-鿿][A-Za-z]{1,3}$/.test(dn0) || dn0.length <= 2);
+        if (!resp.skipped && (!dn0 || oddName) && (!S.charName || oddName || nameMiss++ % 10 === 0)) {
+          // 先試：從頭像右邊開始讀（頭像照片跟名字黏在一起時，整行常變成「法克wv （ 中」）。讀到的行放在最前面，等級的「Lv2★」也靠它
+          try {
+            const pr = lay.regions.party;
+            const nl = await globalThis.HulinOcr.ocrRegion(bmp, lay, { x0: Math.max(pr.x0, 0.703), x1: pr.x1, y0: pr.y0, y1: pr.y1 }, { base: chrome.runtime.getURL(''), maxLines: 8 });
+            if (Adv.detectName(nl)) resp.party = nl.concat(resp.party);
+          } catch (e) {}
+        }
+        if (!resp.skipped && !Adv.detectName(resp.party) && (!S.charName || nameMiss % 10 === 1)) {
           // 平常是淺色字；戰鬥中輪到你時隊伍卡變金色、字變深色
           for (const dark of [false, true]) {
             const txt = await globalThis.HulinOcr.ocrBlock(bmp, lay, lay.regions.party, { base: chrome.runtime.getURL(''), dark });
@@ -2368,7 +2645,8 @@
           }
         }
         // 血條／理智條：面板沒蓋到隊伍卡（或這次有藏面板）才量
-        if (!resp.skipped && (hide || !panelCovers([lay.regions.party]))) {
+        // 畫面文字沒變（skipped）也要量：血條會自己變，關掉背包後也要馬上更新（以前一直顯示背包蓋住時的 0%）
+        if (hide || !panelCovers([lay.regions.party])) {
           try { readVitals(bmp, lay, resp.party); vitalsErr = ''; } catch (e) { vitalsErr = String((e && e.message) || e); }
         }
       } catch (e) {
@@ -2388,7 +2666,8 @@
       checkLevel(resp.party);
       const mainText = resp.main.map(l => l.text).join('\n');
       // 回到大廳建角色＝新的一局，角色可能換了屬性：清掉舊的，進遊戲後重讀
-      if (/建立角色|特殊技能（選一個）|準備好了/.test(mainText) && (S.sheetFor || Object.keys(S.learned).length || Object.keys(S.bought || {}).length)) {
+      if (/建立角色|特殊技能（選一個）|(?<!已經)準備好了(?![，,]?\s*等)/.test(mainText) && (S.sheetFor || Object.keys(S.learned).length || Object.keys(S.bought || {}).length)) {
+        try { const a = JSON.parse(host.dataset.nameChg || '[]'); a.push(new Date().toTimeString().slice(0, 8) + ' 新的一局：' + (mainText.match(/.{0,12}(建立角色|特殊技能（選一個）|準備好了).{0,12}/) || [''])[0]); host.dataset.nameChg = JSON.stringify(a.slice(-8)); } catch (e) {}
         S.learned = {}; S.sheet = null; S.sheetFor = ''; sheetTried = ''; sheetTries = 0; sheetFailAt = 0; S.inv = null; S.bought = {}; save();
       }
       // 開場劇情的角色介紹就有六項屬性，讀得到就不用開背包
@@ -2416,9 +2695,17 @@
       recentText.push(mainText.slice(-300)); if (recentText.length > 4) recentText.shift();
       try { checkObs(); } catch (e) { console.warn('[後室小幫手] 實戰紀錄', e); obs = null; }
       // 背包開著：顯示「往目標的路」懸浮窗；認出一般的遊戲畫面才收起來（懸浮窗蓋住文字時讀不到背包的字）
-      const invNow = sheetSeen || /身上的裝備|背包與裝備/.test(mainText) || (mainText.match(/頭部|身體|腳部|飾品|手套|斗篷|腰間|特殊能力/g) || []).length >= 2;
+      // 背包視窗蓋住時主要文字區常讀不到字；右上角的「關閉 (B)」會被隊伍卡那一區讀到
+      const invNow = sheetSeen || bagTitle || /身上的裝備|背包與裝備/.test(mainText) || (resp.party || []).some(l => /關閉\s*[(（]?\s*B/.test(l.text)) || (mainText.match(/頭部|身體|腳部|飾品|手套|斗篷|腰間|特殊能力/g) || []).length >= 2;
       if (invNow !== invOpen && (invNow || lastRes.kind !== 'unknown')) { invOpen = invNow; if (!invNow) floatShut = false; }
       updateFloat();
+      // 全自動：背包開著超過 10 秒、不是小幫手自己正在用（例如重新載入時舊版開到一半）→ 按 B 關掉，不然一直卡在背包畫面
+      // 除錯：小幫手自己看到的畫面（頁面主控台：document.getElementById('hulin-helper-host').dataset.scr）
+      try { host.dataset.scr = JSON.stringify({ t: Date.now(), invNow, kind: lastRes.kind, best: lastRes.best >= 0 && lastRes.options[lastRes.best] ? lastRes.options[lastRes.best].title : '', play: playMsg, nv: Sense() && NOVEL ? Sense().count(NOVEL) : 0, novel: isNovel(lastRes), why: (lastRes.options || []).map(o => `${String(o.title).slice(0, 10)} ${Math.round((o.score || 0) * 10) / 10} [${(o.hits || []).map(h => h.src).join(',')}]`).join(' / '), m: mainText.slice(-220), h: (resp.header || []).map(l => l.text).join('｜').slice(0, 160), p: (resp.party || []).map(l => l.text).join('｜').slice(0, 100) }); } catch (e) {}
+      if (S.autoPlay && invNow) {          // 這裡是分析本身（busy 是自己設的）；其他動作進行中不會走到這裡
+        if (!invIdleAt) invIdleAt = Date.now();
+        else if (Date.now() - invIdleAt > 10000) { invIdleAt = 0; showPlay('🤖 背包開著沒在用：關掉繼續'); gameKey('b', 'KeyB', 66).catch(() => {}); }
+      } else invIdleAt = 0;
       if (['choice', 'shop', 'vote'].includes(lastRes.kind)) { skillUse = {}; skillMenuOpens = 0; skillMenuShut = false; }
       if (lastRes.kind === 'shop' || shopRead) {
         if (!inShop) { inShop = true; shopVisit++; shopFails = {}; lastBuy = null; boughtLog = []; }
@@ -2455,7 +2742,7 @@
       fresh = true; lastFreshAt = Date.now();
     } catch (e) {
       const m = String((e && e.message) || e);
-      if (/context invalidated/i.test(m)) { setStatus('小幫手更新了，請重新整理遊戲頁', 'err'); stopLoop(); cancelPending(); }
+      if (/context invalidated/i.test(m)) retire();
       else setStatus('錯誤：' + m, 'err');
     } finally { busy = false; }
     if (fresh) afterAnalysis();
@@ -2522,8 +2809,9 @@
       let open = !!inv;
       if (!inv) { const bmp = await captureBitmap(true); if (bmp) { try { open = !!globalThis.HulinOcr.findSheetRegion(bmp, layout()); } finally { bmp.close(); } } }
       if (open) { await gameKey('b', 'KeyB', 66); await sleep(600); }
+      vitals = null; needN = 0;
       if (inv) {
-        const u = inv.used || [];
+        const u = inv.usedItems || [];
         storeInv(inv);
         if (u.length) { showPlay(`🎒 ${why}：用了 ${u.join('、')}`); logEvent('use', `${why} → ${u.join('、')}`); }
         else showPlay(`🎒 ${why}：背包裡沒有能用的道具`);
@@ -2532,7 +2820,7 @@
     } catch (e) {
       showPlay('🎒 用道具失敗：' + String((e && e.message) || e));
     } finally { busy = false; }
-    return !!(inv && inv.used && inv.used.length);
+    return !!(inv && inv.usedItems && inv.usedItems.length);
   }
 
   // ---------- 自動合成 ----------
@@ -2748,6 +3036,12 @@
     g.drawImage(bmp, x0, y0, w, h, 0, 0, w, h);
     const id = g.getImageData(0, 0, w, h);
     const cards = globalThis.HulinPre.partyBars({ data: id.data, width: w, height: h }, S.barGeom);
+    // 除錯：量到什麼寫在面板的 host 上（頁面的主控台可以讀 document.getElementById('hulin-helper-host').dataset.vit）
+    try {
+      const px = (xx, yy) => { const i = (Math.min(h - 1, yy) * w + Math.min(w - 1, xx)) * 4; return [id.data[i], id.data[i + 1], id.data[i + 2]].join(','); };
+      host.dataset.vit = JSON.stringify({ t: Date.now(), k, x0, y0, w, h, bmpW: bmp.width, innerW: innerWidth, geom: S.barGeom, cards,
+        samples: [0.2, 0.3, 0.45, 0.6, 0.75].map(fx => px(Math.round(w * fx), Math.round(h * 0.57))) });
+    } catch (e) {}
     if (!cards.length) return;
     // 多人時有好幾張卡：挑「（你）」那一行下面最近的一張
     let card = cards[0];
@@ -2895,7 +3189,7 @@
     return h;
   }
   function runsText() {
-    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成', seen: '實戰', break: '武器壞了', stat: '加點', qte: 'QTE' };
+    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成', seen: '實戰', break: '武器壞了', stat: '加點', qte: 'QTE', novel: '新房間' };
     return runs.map(r => runLine(r) + '\n' + r.ev.map(e => `  ${fmtT(e.t)} ${KN[e.k] || e.k}：${e.s}`).join('\n') + (r.result ? '\n  結算：' + r.result : '')).join('\n\n');
   }
 
@@ -2919,6 +3213,7 @@
   $('mHint').onclick = () => setMode('hint');
   $('mAuto').onclick = () => setMode('auto');
   $('readSheet').onclick = () => readSheetNow(true);
+  $('reloadExt').onclick = () => { showPlay('🔄 重新載入小幫手…（遊戲不用重新整理）'); chrome.runtime.sendMessage({ type: 'reloadExt' }).catch(() => {}); };
   $('spendStat').onclick = () => spendStatPoint(true);
   $('playstyle').onchange = () => { $('playstyleTxt').textContent = STYLE_TXT[$('playstyle').value]; };
   $('syncBtn').onclick = () => { setSync(false); readSheetNow(true); };
@@ -3045,7 +3340,7 @@
   }
 
   // 除錯用（content script 在獨立環境，網頁本身看不到）
-  globalThis.__hulinDebug = { qteLog: () => qteLog, statLog: () => statLog, startObs, checkObs, seen: () => SEEN, obs: () => obs, readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
+  globalThis.__hulinDebug = { qteLog: () => qteLog, statLog: () => statLog, startObs, checkObs, seen: () => SEEN, novel: () => NOVEL, obs: () => obs, readInvNow, readShop, gearRows, gearHeader, autoStartGear, layout, invDebug: () => lastInvDebug, craftNow, openCraft, craftRows, craftLog: () => craftLog, craftPlan: () => globalThis.HulinShop.craftPlan(S.inv), invFail: () => invFail, state: () => S, last: () => lastRes };
 
   // 玩家 wiki 的樓層資料（data/wiki.json）：樓層筆記、出口表；出口也加進路線速查的樓層圖
   // wiki 的怪物（抗性弱點、出沒樓層、掉落物）併進戰鬥建議用的怪物清單

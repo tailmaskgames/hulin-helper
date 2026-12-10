@@ -190,9 +190,16 @@
         }
       }
       // ④ 實戰紀錄（lib/seen.js）：這個選項以前實際發生過跟攻略不一樣的事
+      let rec = null;
       if (Sn && settings.seen) {
-        const rec = Sn.lookup(settings.seen, res.guide && res.guide.level ? res.guide.level.id : '', o.title);
+        rec = Sn.lookup(settings.seen, res.guide && res.guide.level ? res.guide.level.id : '', o.title);
         if (rec) { const sm = Sn.summarize(rec); o.score += sm.score; o.hits.push({ score: sm.score, note: sm.text, src: '實戰', seen: true }); }
+      }
+      // ⑦ 沒去過的房間（攻略沒資料、也沒有實戰紀錄）：照後室常識和以前新房間的經驗（lib/sense.js）
+      const Sx = need('HulinSense', './sense.js');
+      if (Sx && !rec && !Sx.isKnown(o)) {
+        const j = Sx.judge(o, { style: settings.playstyle || 'balance', vitals: settings.vitals, mem: settings.novel });
+        if (j) { o.score += j.score; o.hits.push(...j.hits); o.novel = true; }
       }
       if (M && L) {
         // 失敗模式的權重（lib/causes.js）：照現在的體力／理智／背包，會重蹈覆轍的選項多扣分

@@ -108,7 +108,7 @@
   const HEADER_NOQ = /(選擇行動|擇行動|[輪輸]到你了|看完之後|按「繼續|繼續探索|買好了|選一個人|跟隨多數|隨多數[:：])/;
 
   function classify(h) {
-    if (/選擇行動|擇行動|[輪輸]到你了|行動$/.test(h)) return 'combat';
+    if (/選擇行動|擇行動|[輪輸翰揄]到你了|到你了[!！]|行動$|行動\s*跟/.test(h)) return 'combat';
     if (/選一個人|由誰|誰來|投.選/.test(h)) return 'vote';
     if (/看完之後|之後按|按「?繼|繼續」/.test(h) && !/繼續探索/.test(h)) return 'continue';
     if (/繼續探索|買好了/.test(h)) return 'shop';
@@ -122,13 +122,17 @@
 
   function median(a) { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; }
 
+  // 有問號的行要像選項框標題：短、不是劇情裡的對話或「你們在 Level ？？？「？？？」」這種斷線重連的回顧
+  // （以前把回顧那行當標題，底下的劇情被當成選項點下去）
+  const isHeaderQ = l => /[？?]/.test(l) && !/Level\s*[？?]|[？?]{2,}|^[「『“"]|[：:]\s*[「『“"]/.test(l) && l.replace(/\s+/g, '').length <= 22;
   function parseScreen(mainInput, headerInput) {
     const objs = lineObjs(mainInput);
     const ls = objs.map(o => o.t);
     // 標題列＝最後一個含問號、或含固定字樣的行（選項都在它下面）
     let hi = -1;
     for (let i = ls.length - 1; i >= 0; i--) {
-      if (/？/.test(ls[i]) || HEADER_NOQ.test(ls[i]) || /多數/.test(ls[i]) || objs[i].hdr) { hi = i; break; }
+      // 「跟隨多數：關」常讀成「跟陋多款」「跟朋多散」，問號也常變成「？?」：看到這種尾巴就算標題列
+      if (isHeaderQ(ls[i]) || HEADER_NOQ.test(ls[i]) || /多數|跟.{0,2}多[數款散敷]\s*[:：]/.test(ls[i]) || objs[i].hdr) { hi = i; break; }
     }
     let forced = null;
     if (hi < 0) {
@@ -140,7 +144,9 @@
     const header = hi >= 0 ? ls[hi] : '';
     const optObjs = hi >= 0 ? objs.slice(hi + 1) : [];
     const optLines = optObjs.map(o => o.t);
-    const kind = forced || (hi >= 0 ? classify(header) : 'unknown');
+    let kind = forced || (hi >= 0 ? classify(header) : 'unknown');
+    // 標題讀歪了（「翰到你了!姻押行動」）但底下第一列是武器攻擊（1d6、耐久）：還是戰鬥選單
+    if (kind === 'choice' && objs.slice(hi + 1, hi + 3).some(o => /\dd\d|耐久/.test(o.t) && !/擲出/.test(o.t))) kind = 'combat';
 
     // 字高：說明列的字比劇情、選項標題小一號
     // 參考字高＝選項各行高度的第 75 百分位（選項標題的大小）
@@ -182,7 +188,8 @@
     }
 
     const head = normalize(textOf(headerInput)).replace(/\s+/g, ' ');
-    return { kind, header, options, story, levelText: head };
+    const ho = hi >= 0 ? objs[hi] : null;
+    return { kind, header, options, story, levelText: head, headAt: ho && ho.y != null ? { x: ho.x, y: ho.y, xl: ho.xl, yt: ho.yt, yb: ho.yb } : null };
   }
 
   // ---------- 檢定 ----------
@@ -288,7 +295,8 @@
       const toks = before.split(/[\s、，,。：:;；!！|]+/).map(t => t.replace(/[^㐀-鿿A-Za-z0-9_]/g, ''))
         .map(t => { const c = t.replace(/[LlI1|][vVy]\d{1,2}[A-Za-z]{0,2}$/, ''); return c.length >= 2 ? c : t; }).filter(t => t.length >= 2);
       // 純數字的多半是「Lv」的誤讀殘渣，優先取有文字的那段
-      const named = toks.filter(t => /[^0-9]/.test(t));
+      // 「Lv1」的 L 不見了只剩「v1」：沒有中文、又只有兩三個字的是等級碎片，不是名字
+      const named = toks.filter(t => /[^0-9]/.test(t) && !(/^[A-Za-z]{1,2}\d{1,2}$/.test(t)));
       if (named.length) return named[named.length - 1].slice(-12);
       if (toks.length) return toks[toks.length - 1].slice(-12);
     }
@@ -362,6 +370,10 @@
   function analyze(mainText, headerText, settings) {
     settings = settings || {};
     const scr = parseScreen(mainText, headerText);
+    // 「（只有你察覺到）那面玻璃牆特別大…　說出來」：感知高才看得到的提示列，夾在選項框裡，不是選項（點了只是說給隊友聽）
+    const SENSE_ROW = /^[（(]?\s*只有你[察查]?[覺觉]?到|^[（(]\s*只有你/;
+    const senseRows = scr.options.filter(o => SENSE_ROW.test(o.title));
+    if (senseRows.length) { scr.options = scr.options.filter(o => !SENSE_ROW.test(o.title)); scr.story = scr.story.concat(senseRows.map(o => o.title + (o.detail ? ' ' + o.detail : ''))); }
     // 戰鬥裡按「技能」會跳出技能清單（最後一列「返回」）：標題列不一定寫「選擇行動」，也要當戰鬥處理
     if (scr.kind !== 'combat' && scr.options.some(o => BACK_RE.test(o.title.trim())) &&
         (settings.prevKind === 'combat' || scr.options.some(o => SKILL_MARK.test(o.title + ' ' + o.detail) || SKILL_NAMES.test(o.title)))) scr.kind = 'combat';
@@ -411,6 +423,7 @@
       c.steps = d.steps;
       res.summary = d.summary || c.advice;
       if (d.pick >= 0) res.best = d.pick;
+      if (d.scroll) c.needScroll = true;
     } else if (scr.kind === 'continue') {
       res.summary = '只能按「繼續」';
     } else if (scr.kind === 'shop') {
@@ -492,7 +505,12 @@
     // 每個選項在畫面上的位置（自動點選用）；rows＝選項框裡的每一列（含「繼續」）
     res.options.forEach((o, i) => { const so = scr.options[i]; if (so && so.y != null) { o.x = so.x; o.y = so.y; o.xl = so.xl; o.xr = so.xr; o.yt = so.yt; o.yb = so.yb; } });
     res.rows = scr.options;
+    res.headAt = scr.headAt;
     res.tie = false;
+    // 灰掉的選項（「——已經做過了」「——錢不夠」…）點了沒反應：永遠不選（以前會一直點它卡住）
+    const GREY = /已經?做過|錢不夠|硬幣不夠|[—―－-]{2}\s*(?:不夠|需要|沒有|缺少?|條件|無法|不能)/;
+    res.options.forEach(o => { if (GREY.test(o.title + ' ' + (o.detail || ''))) { o.done = true; o.score = -99; } });
+    if (res.best >= 0 && res.options[res.best] && res.options[res.best].done) res.best = -1;
     if (res.best < 0 && res.options.length > 1 && scr.kind !== 'continue' && scr.kind !== 'shop') {
       let bi = 0;
       res.options.forEach((o, i) => { if (o.score > res.options[bi].score) bi = i; });
@@ -534,7 +552,9 @@
       if (CB_NOISE.test(o.title)) return { type: 'noise' };
       if (BACK_RE.test(o.title.trim())) return { type: 'back' };
       // 主選單上的「技能」鍵（點了才會列出技能）
-      if (!sub && SKILL_MENU.test(o.title.trim()) && !SKILL_NAMES.test(o.title)) return { type: 'skillmenu' };
+      // 「技能　撤退路線、緊急處置」這種（後面列出有哪些技能，OCR 常把整列黏成一行）也是：點了才進技能清單，不是直接放技能
+      if (!sub && (SKILL_MENU.test(o.title.trim()) && !SKILL_NAMES.test(o.title) || /^(戰鬥|特殊)?技能(?!清單)/.test(o.title.trim())))
+        return { type: 'skillmenu', escape: /逃|撤退|脫離|離開戰鬥/.test(t) };
       if (i === iAtk) return { type: 'attack' };
       if (i === iRun) return { type: 'flee' };
       if (/^防[禦禁御]|^防守|^閃[躲避]|^格擋/.test(o.title)) return { type: 'defend' };
@@ -582,8 +602,9 @@
     if (iBack >= 0) {
       const pickOf = k => ready.find(x => x.k.skill.kind === k);
       let pk = null, why2 = '';
-      if (hpF != null && hpF <= 0.6 && pickOf('heal')) { pk = pickOf('heal'); why2 = `回復技能，HP 約 ${pct(hpF)}`; }
-      else if (((hpF != null && hpF <= fleeAt) || style === 'flee') && pickOf('escape')) { pk = pickOf('escape'); why2 = style === 'flee' ? '逃跑避戰模式，用逃脫技能' : `HP 只剩約 ${pct(hpF)}，用逃脫技能`; }
+      // 逃跑避戰、或體力已經低到該逃：逃脫技能優先（逃掉就不用再挨打），其次才是回血
+      if (((hpF != null && hpF <= fleeAt) || style === 'flee') && pickOf('escape')) { pk = pickOf('escape'); why2 = style === 'flee' ? '逃跑避戰模式，用逃脫技能' : `HP 只剩約 ${pct(hpF)}，用逃脫技能`; }
+      else if (hpF != null && hpF <= 0.6 && pickOf('heal')) { pk = pickOf('heal'); why2 = `回復技能，HP 約 ${pct(hpF)}`; }
       else if (pickOf('attack')) { pk = pickOf('attack'); why2 = '攻擊技能' + wNote(pk.i); }
       else if (pickOf('defend')) { pk = pickOf('defend'); why2 = '防禦技能'; }
       if (pk) { steps.push(`② 技能清單：用「${name(pk.i)}」（${why2}）`); return { pick: pk.i, steps, summary: `放技能「${name(pk.i)}」` }; }
@@ -609,6 +630,18 @@
     const easyRun = style !== 'fight' && hitP != null && hitP < 0.55 && runs.length && runs[0].p != null && runs[0].p >= 0.65;
     // 逃跑避戰：逃脫技能（例如「撤退路線」）優先，再來才是一般逃跑；成功率低也照逃
     if (style === 'flee' && runs.length) runs.sort((a, b) => (b.skill - a.skill) || ((b.p == null ? 0.5 : b.p) - (a.p == null ? 0.5 : a.p)));
+    // 要逃：逃脫技能還沒用過、技能清單裡有（「技能　撤退路線、…」）→ 先打開技能清單用它
+    const iMenu = idx('skillmenu');
+    const escUsed = Object.keys(used).some(k => /逃|撤退|脫離|離開/.test(k));
+    if (why.length && !esc.length && iMenu >= 0 && kinds[iMenu].escape && !escUsed && !settings.skillMenuShut) {
+      steps.push(`① 逃跑：要逃（${why.join('、')}）→ 先打開技能清單，用逃脫技能`);
+      return { pick: iMenu, steps, summary: '打開技能清單用逃脫技能' };
+    }
+    // 逃脫技能用過了（失敗）或沒有、畫面上又沒有「逃跑」那一列（選項太多，被擠到選項框下面）：往下捲到底再讀一次
+    if (why.length && !runs.length && iRun < 0 && !settings.fleeScrolled) {
+      steps.push(`① 逃跑：要逃（${why.join('、')}），但「逃跑」不在畫面上 → 選項框往下捲找`);
+      return { pick: -1, scroll: true, steps, summary: '「逃跑」在選項框下面：往下捲' };
+    }
     if ((why.length || easyRun) && runs.length) {
       const r = runs[0];
       if (style === 'flee' || r.p == null || r.p >= 0.45) {
