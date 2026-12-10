@@ -1,0 +1,365 @@
+<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>《狐霖的後室 RPG》重玩性診斷與設計改進建議</title><style>
+:root{--bg:#faf8f3;--fg:#22201c;--mut:#6b655a;--acc:#8a5a00;--line:#e2dccf;--card:#fff;--hl:#fff4d6}
+@media (prefers-color-scheme: dark){:root{--bg:#1c1b18;--fg:#ebe6da;--mut:#a39d90;--acc:#e0b050;--line:#3a3730;--card:#25231f;--hl:#3a3220}}
+a{color:var(--acc)}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.75 "Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif}
+main{max-width:1080px;margin:0 auto;padding:28px 22px 80px}h1{font-size:28px;margin:0 0 6px}h2{font-size:22px;margin:42px 0 12px;padding-bottom:6px;border-bottom:2px solid var(--line)}
+h3{font-size:18px;margin:26px 0 8px}h4{font-size:15px;margin:14px 0 4px;color:var(--acc)}p,li{max-width:80ch}.mut{color:var(--mut);font-size:13px}
+table{border-collapse:collapse;width:100%;margin:8px 0 16px;font-size:14px;background:var(--card)}th,td{border:1px solid var(--line);padding:6px 9px;vertical-align:top;text-align:left}
+th{background:var(--hl)}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+nav.toc{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 18px;margin:16px 0}nav.toc ol{margin:4px 0;padding-left:22px}
+.kpi{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}.kpi div{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 14px;min-width:150px;flex:1;font-size:13px;color:var(--mut)}.kpi b{display:block;font-size:22px;color:var(--fg)}
+.card{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:8px;padding:6px 18px 12px;margin:18px 0}
+.card h3{margin-top:12px}.tag{display:inline-block;font-size:12px;padding:0 8px;margin:0 4px 2px 0;border-radius:10px;background:var(--hl);color:var(--acc);font-weight:600}
+.box{background:var(--hl);border-radius:8px;padding:10px 16px;margin:12px 0}
+</style></head><body><main>
+
+<h1>《狐霖的後室 RPG》重玩性診斷與設計改進建議</h1>
+<p class="mut">整理日期 2026-12-11｜數據來源：狐霖後室小幫手內建的攻略資料庫（社群攻略 2026-11-09、Wiki 2026-12-09、上游角色分類頁）。非官方資料。本文的改進建議是個人設計意見，不代表開發者的規劃。完整的數據分析請見同資料夾的<a href="analysis.html">玩法分析報告</a>。</p>
+
+<div class="kpi">
+<div><b>27,519</b>事件卡</div>
+<div><b>48,224</b>對話與行動選項</div>
+<div><b>7,852</b>被角色或特質鎖住的選項（16%）</div>
+<div><b>3.7%</b>「後續」卡占全部事件卡的比例</div>
+<div><b>13 點</b>角色屬性總和中位數（多數在 12～14）</div>
+<div><b>約 10 次</b>安頓結局才夠解鎖一名 100 碎片的角色</div>
+</div>
+
+<nav class="toc"><b>目錄</b><ol>
+<li><a href="#s1">摘要</a></li>
+<li><a href="#s2">問題診斷：重複感從哪裡來</a></li>
+<li><a href="#s3">對照：柏德之門、殺戮尖塔與本作</a></li>
+<li><a href="#s4">設計原則</a></li>
+<li><a href="#s5">八項改進建議</a></li>
+<li><a href="#s6">競品參考</a></li>
+<li><a href="#s7">構築感與近年參考作品</a></li>
+<li><a href="#s8">優先順序</a></li>
+<li><a href="#s9">分階段路線圖</a></li>
+<li><a href="#s10">怎麼知道改得有沒有效</a></li>
+<li><a href="#s11">資料來源與限制</a></li>
+</ol></nav>
+
+<h2 id="s1">1. 摘要</h2>
+<p>這款遊戲的事件文字有柏德之門式的選項風味，內容量也很大：近兩萬八千張事件卡、近五萬個選項。但玩幾局就會膩，原因不是內容不夠，而是<b>內容被安排成「一次性消耗品」</b>：</p>
+<ul>
+<li><b>每局都從 L0 開始</b>，最常重看的是同一批開場事件。</li>
+<li><b>選項看「你是誰」，不看「你做過什麼」</b>。一局內的選擇很少影響後面，選項也會在知道答案後被「解完」。</li>
+<li><b>變化押在換角色，但角色貴又同質</b>。解鎖一名角色要 100 碎片，換到手的主要是換了配點的數值，玩法差不多，又不一定撐得到看新劇情。</li>
+</ul>
+<p>殺戮尖塔同樣是明牌、同樣重複，卻能一直重玩，因為它的變化來自<b>每局當場組出來的構築和取捨</b>，不是來自讀新的文字。</p>
+<div class="box"><b>核心建議：</b>不必再寫更多內容，而是把現有內容從「鎖在角色身上」改成「每局隨構築打開」。如果只能改三件事：
+<ol style="margin:4px 0">
+<li><b>特質可以在一局中撿到</b>：不必新寫文字，就能把 3,633 個需要特質的選項變成每局的變數。</li>
+<li><b>L0 壓成開局三選一</b>：拿掉最大的重複來源。</li>
+<li><b>碎片改成獎勵發現新內容</b>：把「農碎片」變成「探索」。</li>
+</ol></div>
+<p>第 6、7 章整理了可以參考的作品。其中第 7 章說明：不用真的做卡牌，也能做出「卡牌構築感」（三選一、組合效果、流派成形），並建議加上<b>標籤組合</b>系統，讓事件選項看這局湊出來的構築。</p>
+
+<h2 id="s2">2. 問題診斷：重複感從哪裡來</h2>
+
+<h3>2.1 L0 是每局必經的關口</h3>
+<p>L0 共有 221 張事件卡：探索入口 92、事件 74、位移 13、後續 12、戰鬥 10、出口 8。每局只會抽到一部分，但開過幾局後，開場就一直撞到看過的內容。後面的層會因岔路分開，L0 卻是所有局的共同起點，所以重複感最集中在這裡。</p>
+
+<h3>2.2 通用事件在各層反覆出現</h3>
+<p>「通用」事件卡有 5,866 張，佔全部事件卡的 21%，共 12,585 個選項，在各層共用。換到新的層，仍常遇到同一批通用事件，所以玩家會覺得「到哪裡都差不多」。</p>
+
+<h3>2.3 選項看身分，不看經歷</h3>
+<p>L0 的 339 個選項中有 141 個有前提，內容是特質 61、限定角色 29，其餘大多是持有物品或屬性門檻，<b>幾乎沒有「你之前做過什麼」</b>。全遊戲的「後續」卡只有 1,017 張（3.7%）。所以一局之內的選擇很少在之後產生回響。這正是柏德之門最強、本作最弱的地方。</p>
+
+<h3>2.4 選項會被「解完」</h3>
+<p>全部選項中有 32,516 個（67%）不需要檢定，結果是固定的。剩下需要檢定的選項，大多也有一個成功率明顯較高的解。只要知道答案，同一個事件就沒有取捨了，第五次遇到時只是在照表操作。攻略和小幫手這類工具也會讓選項更快被解完。</p>
+
+<h3>2.5 解鎖經濟：農碎片的成本太高</h3>
+<table><thead><tr><th>項目</th><th>數據</th></tr></thead><tbody>
+<tr><td>角色解鎖價</td><td>107 名中有 88 名是 100 碎片加帳號 Lv15；另有 7 名標價 100 碎片、取得條件待核；只有 4 名是 75 碎片。</td></tr>
+<tr><td>各類結局給的碎片（中位數）</td><td>安頓 10（最高 22）、特殊 8、危險 4、純白 12</td></tr>
+<tr><td>換算</td><td>只算結局的碎片，解鎖一名角色約需 10 次安頓結局，或 25 次危險結局。</td></tr>
+</tbody></table>
+<p>這形成一個負向循環：<b>為了看新劇情要換角色 → 換角色要農碎片 → 農碎片要重複走熟悉的路線 → 解鎖的角色不一定比較強 → 撐不到新劇情</b>。</p>
+
+<h3>2.6 角色同質：花 100 碎片只換到換了配點的數值</h3>
+<ul>
+<li>六項屬性的總和：幾乎所有角色都在 12～14 點，中位數 13。唯一例外是活動限定的「小卒」（16 點）。</li>
+<li>技能數：71 名角色只有 2～3 個技能，而且多半來自特質和起始裝備。</li>
+<li>角色限定選項全遊戲有 4,219 個，是換角色最主要的回報，但分散在各層，要走得夠遠才遇得到。</li>
+</ul>
+<p>結果是解鎖給玩家的是「打開某些對話的鑰匙」，而不是「一種新玩法」。</p>
+
+<h3>2.7 死亡學不到東西</h3>
+<p>很多死亡來自擲骰檢定失敗，或事件結果沒有預告。玩家死了之後比較常覺得「運氣不好，又要從 L0 重來」，而不是「下次我知道怎麼做」。少了「學習 → 變強」的循環，重來就只剩成本。</p>
+
+<h2 id="s3">3. 對照：柏德之門、殺戮尖塔與本作</h2>
+<table><thead><tr><th>面向</th><th>柏德之門</th><th>殺戮尖塔</th><th>狐霖的後室 RPG</th></tr></thead><tbody>
+<tr><td>設計目標</td><td>一條長篇劇情，主要玩一次</td><td>短局，重複遊玩</td><td>短局，重複遊玩</td></tr>
+<tr><td>變化來源</td><td>選擇的後果累積，改變世界和同伴</td><td>每局當場組出的牌組和遺物</td><td>寫好的事件文字，加上角色限定選項</td></tr>
+<tr><td>內容會不會用完</td><td>會，但本來就不打算重玩</td><td>幾乎不會：組合多到玩不完</td><td>會：文字看過就不新鮮</td></tr>
+<tr><td>選擇的性質</td><td>立場和人際，沒有標準答案</td><td>明牌，但永遠要取捨</td><td>大多有最佳解，知道答案後就沒有張力</td></tr>
+<tr><td>一局內的連貫性</td><td>極強</td><td>強：前面拿的牌影響後面每場戰鬥</td><td>弱：只有 3.7% 是後續卡</td></tr>
+<tr><td>解鎖給什麼</td><td>—</td><td>新玩法：4 個角色核心機制完全不同，幾局就開完</td><td>新鑰匙：107 名角色玩法相近，每名約 10 次安頓結局</td></tr>
+<tr><td>死了之後</td><td>讀檔</td><td>知道自己哪裡錯，想再來</td><td>覺得是運氣，又要重農</td></tr>
+<tr><td>開局</td><td>—</td><td>第一場戰鬥就開始組牌</td><td>重讀 L0 的熟悉事件</td></tr>
+</tbody></table>
+
+<h2 id="s4">4. 設計原則</h2>
+<ol>
+<li><b>系統優先於內容</b>：讓現有內容因不同組合而產生新意，比再寫一萬張事件卡更持久。</li>
+<li><b>選擇要有取捨</b>：同一個選項在不同局應該有不同的最佳解，不能永遠只有一個標準答案。</li>
+<li><b>一局要有連貫性</b>：前面做的事，後面要有回響。</li>
+<li><b>獎勵探索，不獎勵重複</b>：資源應該流向走新路的玩家，而不是走最穩路線的玩家。</li>
+<li><b>失敗要能學到東西</b>：死亡應該留下知識或新內容，而不是只留下重來的成本。</li>
+</ol>
+
+<h2 id="s5">5. 八項改進建議</h2>
+
+<div class="card">
+<h3>建議 A：特質可以在一局中撿到（特質卡）</h3>
+<span class="tag">影響：極高</span><span class="tag">成本：低～中</span><span class="tag">對應原則 1、2</span>
+<h4>現況</h4><p>3,633 個選項需要特定特質，但特質綁在角色身上，只有選到對的角色才看得到。</p>
+<h4>改法</h4><p>事件獎勵、戰鬥獎勵和商店都可以掉落「特質卡」，作用類似殺戮尖塔的遺物。例如撿到「機械師」，這局後面所有「需要特質：機械師」的選項就打開了。一局可以持有的特質數設上限（例如 3～4 張），讓玩家必須取捨。</p>
+<h4>為什麼有效</h4><p>同一個事件，這局可能多出三個隱藏選項，下一局一個也沒有。<b>事件文字完全不用改</b>，每局能走的路線就不同。玩家撿特質時也會開始想「這張跟我要去的層搭不搭」，形成構築的樂趣。</p>
+<h4>可重用的現有內容</h4><p>全部需要特質的選項，以及現有特質的效果描述。</p>
+<h4>參考作品</h4><p>FTL 的藍色選項：船員和裝備都在一局內取得，所以每局可用的特殊選項都不同。Death Road to Canada：隨機招募的隊友帶著特質，特質會打開事件選項。（詳見<a href="#s6">第 6 章</a>）</p><h4>風險與對策</h4><ul><li><b>特質疊加破壞平衡</b>：用持有上限和稀有度控制。</li><li><b>角色失去個性</b>：「限定角色」的 4,219 個選項維持專屬，只開放「需要特質」的選項。</li></ul>
+</div>
+
+<div class="card">
+<h3>建議 B：選擇留下足跡（跨層呼應）</h3>
+<span class="tag">影響：高</span><span class="tag">成本：中～高（需要寫作）</span><span class="tag">對應原則 3</span>
+<h4>現況</h4><p>選項的前提幾乎只看身分、物品和屬性。業力和 48 層的隱藏計量雖然存在，但影響範圍有限。</p>
+<h4>改法</h4><p>擴大成「這局的足跡」標記。例如在 L0 救過某人、拿過某個物品、騙過某個實體，之後在其他層就出現呼應的選項或後續事件。不必每個事件都改，<b>每層有幾個呼應先前選擇的事件</b>，就能讓玩家感覺「我做的事有後果」。</p>
+<h4>為什麼有效</h4><p>這是柏德之門讓人不覺得重複的核心機制：同一個場景，帶著不同的過去走到那裡，內容就不一樣。</p>
+<h4>可重用的現有內容</h4><p>業力系統、隱藏計量、現有的 1,017 張後續卡。</p>
+<h4>參考作品</h4><p>Griftlands：被你幫過或得罪的人會在同一局後面回來找你。Darkest Dungeon 2：隊員關係隨這局的經歷改變。（詳見<a href="#s6">第 6 章</a>）</p><h4>風險與對策</h4><ul><li><b>寫作量大</b>：先從 L0 到 L3 這些最常經過的層開始做。</li><li><b>玩家看不出因果</b>：呼應出現時用一句提示點出來，例如「你想起在大廳遇到的那個人……」。</li></ul>
+</div>
+
+<div class="card">
+<h3>建議 C：L0 壓成開局三選一</h3>
+<span class="tag">影響：高</span><span class="tag">成本：低</span><span class="tag">對應原則 2、4</span>
+<h4>現況</h4><p>每局都要重新走過 L0 的熟悉事件，這段時間對這局後面的發展影響很小。</p>
+<h4>改法</h4><p>帳號第一次通過 L0 之後，開局改成三選一的「入口」，例如：</p>
+<ul><li>多帶一樣物品。</li><li>先拿一張特質卡（搭配建議 A）。</li><li>直接從 L1 或 L2 開始，但理智較低。</li></ul>
+<p>想完整重玩 L0 的玩家仍然可以選。</p>
+<h4>為什麼有效</h4><p>拿掉最大的重複來源，同時讓開局的第一個選擇就影響構築。殺戮尖塔開局的祝福選項就是同樣的思路。</p>
+<h4>參考作品</h4><p>殺戮尖塔的開局祝福選項。（詳見<a href="#s6">第 6 章</a>）</p><h4>風險與對策</h4><ul><li><b>新玩家錯過教學</b>：只在第一次通過 L0 後才開放。</li><li><b>L0 的結局變少人看</b>：其中一個入口選項可以是「在大廳多待一下」，保留 L0 的探索，並提高 L0 的獎勵。</li></ul>
+</div>
+
+<div class="card">
+<h3>建議 D：每局加一個「這局的狀況」</h3>
+<span class="tag">影響：中～高</span><span class="tag">成本：低～中</span><span class="tag">對應原則 2</span>
+<h4>現況</h4><p>同一個事件的最佳選項每局都一樣，知道答案後就沒有張力。</p>
+<h4>改法</h4><p>每局隨機一到兩個環境修正，開局就公開，例如：</p>
+<ul><li>「燈光不穩」：感知檢定 −1，但隱藏出口比較容易出現。</li><li>「實體活躍」：戰鬥變多，但戰利品比較好。</li><li>「物資短缺」：補給事件變少，但商店打折。</li></ul>
+<h4>為什麼有效</h4><p>狀況不同，同一事件的最佳選項就不同，玩家即使背熟攻略也要每局重新判斷。</p>
+<h4>參考作品</h4><p>Darkest Dungeon 的光線機制：越暗越危險，但獎勵也越好。Curious Expedition 2：理智越低，越容易觸發壞事件。（詳見<a href="#s6">第 6 章</a>）</p><h4>風險與對策</h4><ul><li><b>覺得被針對、不公平</b>：每個修正都要有好處也有壞處，並在開局清楚標示。</li></ul>
+</div>
+
+<div class="card">
+<h3>建議 E：角色招牌規則（以流派為單位）</h3>
+<span class="tag">影響：高</span><span class="tag">成本：中～高</span><span class="tag">對應原則 1</span>
+<h4>現況</h4><p>屬性總和幾乎都是 12～14 點，技能只有 2～3 個，角色之間主要差在配點。</p>
+<h4>改法</h4><p>每個角色加一條改變遊戲規則的招牌能力，例如：</p>
+<ul><li>每層可以重擲一次檢定。</li><li>選擇前可以先看到失敗的結果。</li><li>魅力檢定可以改用智力。</li><li>理智越低，傷害越高。</li></ul>
+<p>107 名角色逐一設計太重，可以先分成十幾個流派，每個流派一條核心規則，同流派的角色再各自微調。</p>
+<h4>為什麼有效</h4><p>換角色從「換數字」變成「換玩法」。殺戮尖塔只有 4 個角色卻百玩不膩，就是因為每個角色的核心機制完全不同。</p>
+<h4>參考作品</h4><p>Don't Starve：每個角色都有一條改變玩法的規則。殺戮尖塔：只有 4 個角色，但核心機制各不相同。（詳見<a href="#s6">第 6 章</a>）</p><h4>風險與對策</h4><ul><li><b>強弱失衡</b>：每條規則都要有代價，或限制使用次數。</li><li><b>工作量</b>：先做流派，再細修個別角色。</li></ul>
+</div>
+
+<div class="card">
+<h3>建議 F：碎片獎勵「發現新東西」</h3>
+<span class="tag">影響：高</span><span class="tag">成本：低</span><span class="tag">對應原則 4</span>
+<h4>現況</h4><p>碎片主要來自結局，安頓結局中位數 10 碎片。最有效率的做法是重複走最穩的路線，這正好讓遊戲更快變膩。</p>
+<h4>改法</h4><ul>
+<li>第一次看到某個事件、第一次走到某個結局、第一次抵達某一層，都給碎片（以帳號計，只給一次）。</li>
+<li>降低第一名角色的解鎖價，或讓未解鎖的角色可以試玩一局，先知道值不值得花 100 碎片。</li>
+<li>在帳號頁顯示收集進度，例如「L0 事件已看過 38／74」，讓探索的目標看得見。</li></ul>
+<h4>為什麼有效</h4><p>資源開始流向走新路的玩家，「農」就變成「探索」，跟建議 A、C 互相加強：撿到特質打開新選項，新選項又帶來碎片。</p>
+<h4>參考作品</h4><p>Hades：每次重來都會推進一點劇情或解鎖，讓玩家想再開一局。（詳見<a href="#s6">第 6 章</a>）</p><h4>風險與對策</h4><ul><li><b>玩家看攻略刷「第一次」</b>：首次獎勵本來就只給一次，影響有限，而且照攻略走新路線也算是在探索。</li></ul>
+</div>
+
+<div class="card">
+<h3>建議 G：檢定透明，失敗也能往前走</h3>
+<span class="tag">影響：中</span><span class="tag">成本：中</span><span class="tag">對應原則 5</span>
+<h4>現況</h4><p>許多死亡來自看不到風險的檢定失敗，失敗的結果多半只是扣 HP 或理智。</p>
+<h4>改法</h4><ul>
+<li>選擇前顯示 DC 和成功機率，讓玩家知道自己在賭什麼。可以做成選項設定，喜歡神祕感的玩家可以關掉。</li>
+<li>失敗不只是懲罰，也打開另一條比較糟但有內容的分支。失敗本身就成了新劇情。</li></ul>
+<h4>為什麼有效</h4><p>風險可見，玩家會覺得死亡是自己的選擇。失敗有內容，玩家甚至會想故意失敗看看會發生什麼。</p><h4>參考作品</h4><p>Into the Breach：敵人的下一步完全公開，明牌也能有深度。（詳見<a href="#s6">第 6 章</a>）</p>
+</div>
+
+<div class="card">
+<h3>建議 H：死亡累積成永久知識</h3>
+<span class="tag">影響：中～高</span><span class="tag">成本：中～高</span><span class="tag">對應原則 5</span>
+<h4>現況</h4><p>死亡只留下重來的成本。</p>
+<h4>改法</h4><ul>
+<li>死在某個實體手上一次，圖鑑就記錄牠的弱點，下一局遇到時多一個應對選項。現有 199 種敵人都有戰術解法，可以直接當作解鎖內容。</li>
+<li>讓某些 NPC 記得你死過幾次、走過哪些結局，對話跟著改變，像 Hades 那樣把「重來」本身寫進劇情。</li></ul>
+<h4>為什麼有效</h4><p>玩家死了之後想的是「下次我知道怎麼辦」，而不是「又要重農」。</p><h4>參考作品</h4><p>Sunless Sea：船長死後可以把部分遺產留給下一任。Hades：NPC 會對你的死亡做出反應。Wildermyth：老角色可以帶到新的冒險。（詳見<a href="#s6">第 6 章</a>）</p>
+</div>
+
+<h3>其他可以考慮的方向</h3>
+<ul>
+<li><b>難度階梯</b>：通關後開放逐級加難的規則，給熟練玩家長期目標。</li>
+<li><b>每日挑戰</b>：所有人使用同一組開局、狀況和角色，比較誰走得最遠，讓熟練玩家有新的玩法。</li>
+</ul>
+
+<h2 id="s6">6. 競品參考</h2>
+<p>以下是「Roguelite＋生存」或「文字事件＋前提選項」的同類作品，按可以借鏡的面向分成四類，最後列出每項建議可以對照哪些作品。只借鏡設計思路，不建議照搬具體內容。</p>
+
+<h3>6.1 最接近「爬塔＋生存」的</h3>
+<table><thead><tr><th style="width:18%">作品</th><th style="width:28%">是什麼</th><th>值得借鏡的地方</th></tr></thead><tbody>
+<tr><td><b>Nowhere Prophet</b></td><td>牌組構築加荒原車隊求生，要管食物和希望</td><td>隊友就是卡牌，受傷的追隨者再受傷就會永久死亡。<b>生存資源和構築綁在一起</b>，不是兩套各自獨立的系統。</td></tr>
+<tr><td><b>Darkest Dungeon 2</b></td><td>小隊 Roguelite，駕著馬車一路往前走</td><td>「壓力」的作用幾乎等於本作的理智；選路、補給和旅店道具都是一局內的構築。<b>隊員之間的關係會隨這局發生的事改變</b>。</td></tr>
+<tr><td><b>Card Survival: Tropical Island</b></td><td>全部用卡牌呈現的荒島求生</td><td>飢餓、口渴、體力都做成卡牌互動，可以參考怎麼讓<b>吃喝和背包管理</b>變得有趣，而不是只扣數字。</td></tr>
+<tr><td><b>Death Road to Canada</b></td><td>公路逃亡的生存 Roguelite，文字事件很多</td><td>隊友是一局中隨機招募的，各有特質，<b>特質會打開特定事件選項</b>。</td></tr>
+</tbody></table>
+
+<h3>6.2 文字事件加前提選項（和本作結構最像）</h3>
+<table><thead><tr><th style="width:18%">作品</th><th>值得借鏡的地方</th></tr></thead><tbody>
+<tr><td><b>FTL: Faster Than Light</b></td><td><b>最值得研究的一款。</b>事件同樣是文字加選項；擁有特定種族的船員或特定裝備時，會出現藍色的特殊選項，跟本作的「限定角色」和「需要特質」幾乎一樣。差別在於那些船員和裝備<b>都是一局內取得的</b>，所以每局看得到的藍色選項都不同。</td></tr>
+<tr><td><b>Curious Expedition 2</b></td><td>探險地圖加理智值：走得越遠，理智掉得越多，理智低時會觸發壞事件。隊友有特質，也會影響事件。</td></tr>
+<tr><td><b>Sunless Sea</b></td><td>恐怖風格的文字航海，要管恐懼值、燃料和補給。<b>船長死後可以把部分遺產留給下一任</b>，死亡不會全部歸零。</td></tr>
+<tr><td><b>Griftlands</b></td><td>對話也是牌組構築：談判一副牌，戰鬥另一副牌。被你幫過或得罪的人會在這局後面回來找你，還會變成牌組裡的增益卡或負面卡。<b>最接近「柏德之門式對話」加「爬塔構築」的組合</b>。</td></tr>
+</tbody></table>
+
+<h3>6.3 恐怖與理智機制</h3>
+<table><thead><tr><th style="width:18%">作品</th><th>值得借鏡的地方</th></tr></thead><tbody>
+<tr><td><b>Don't Starve</b></td><td>生命、飢餓、理智三條資源，跟本作幾乎一樣。<b>每個角色都有一條改變玩法的規則</b>，例如有角色餓了會變弱、有角色自帶鬼魂幫手。</td></tr>
+<tr><td><b>Darkest Dungeon（一代）</b></td><td>壓力與崩潰機制；光線越暗越危險，但獎勵也越好，是用「環境條件」換取風險與回報的例子。</td></tr>
+<tr><td><b>Inscryption</b></td><td>恐怖風格的牌組構築，劇情會隨著重玩推進，把「重來」本身變成敘事的一部分。</td></tr>
+</tbody></table>
+
+<h3>6.4 跨局敘事（解決「死了就歸零」）</h3>
+<table><thead><tr><th style="width:18%">作品</th><th>值得借鏡的地方</th></tr></thead><tbody>
+<tr><td><b>Hades</b></td><td>NPC 會對你的每次死亡和進度做出反應，重來本身就是劇情。</td></tr>
+<tr><td><b>Wildermyth</b></td><td>程序生成的角色故事，角色的外表和能力會因經歷改變，老角色還能帶到新的冒險。</td></tr>
+<tr><td><b>Into the Breach</b></td><td>敵人的下一步完全公開。明牌也能有深度，玩家輸了會清楚知道是哪一步出錯。</td></tr>
+</tbody></table>
+
+<h3>6.5 建議與參考作品對照</h3>
+<table><thead><tr><th style="width:22%">建議</th><th style="width:26%">參考作品</th><th>要看的地方</th></tr></thead><tbody>
+<tr><td>A 特質卡</td><td>FTL、Death Road to Canada</td><td>一局內取得的船員、裝備或隊友特質，怎麼打開事件裡的特殊選項。</td></tr>
+<tr><td>B 跨層呼應</td><td>Griftlands、Darkest Dungeon 2</td><td>被幫過或得罪的人怎麼在後面回來；隊員關係怎麼隨經歷改變。</td></tr>
+<tr><td>C 開局三選一</td><td>殺戮尖塔</td><td>開局的祝福選項：一個選擇就決定這局的起手方向。</td></tr>
+<tr><td>D 每局狀況</td><td>Darkest Dungeon、Curious Expedition 2</td><td>光線與理智如何改變事件的風險和獎勵。</td></tr>
+<tr><td>E 角色招牌規則</td><td>Don't Starve、殺戮尖塔</td><td>少數角色、每個角色一條核心機制，換角色就是換玩法。</td></tr>
+<tr><td>F 碎片獎勵發現</td><td>Hades</td><td>每次重來都會推進一點劇情或解鎖，讓玩家想再開一局。</td></tr>
+<tr><td>G 檢定透明與失敗分支</td><td>Into the Breach</td><td>公開資訊，但仍保留決策深度。</td></tr>
+<tr><td>H 死亡累積知識</td><td>Sunless Sea、Hades、Wildermyth</td><td>遺產傳承、NPC 記得你、老角色帶到下一次冒險。</td></tr>
+<tr><td>整體生存循環</td><td>Nowhere Prophet、Card Survival: Tropical Island</td><td>生存資源怎麼和構築綁在一起，而不是兩套各自運作的系統。</td></tr>
+</tbody></table>
+<div class="box"><b>優先研究的三款：</b>
+<ol style="margin:4px 0">
+<li><b>FTL</b>：結構和本作最像，示範了「前提選項在一局內取得」怎麼讓同樣的文字事件每局都不同。</li>
+<li><b>Darkest Dungeon 2</b>：壓力、補給和選路的生存循環，加上隊員關係的累積，最接近本作的生存面。</li>
+<li><b>Griftlands</b>：示範對話怎麼成為玩法本身，以及一局內的選擇怎麼在後面回來找你。</li>
+</ol></div>
+
+<h2 id="s7">7. 構築感與近年參考作品</h2>
+<p>第 6 章的作品大多是 2012～2021 年的經典，畫面和操作有年代感。本章補充兩件事：一是「卡牌構築感」由哪些元素組成，不用真的做卡牌也能有；二是 2021 年以後的參考作品。2025～2026 年的新作我沒有玩過，描述來自評測與新聞（見<a href="#s11">第 11 章</a>的來源）。</p>
+
+<h3>7.1 「卡牌構築感」由什麼組成</h3>
+<table><thead><tr><th style="width:16%">要素</th><th style="width:32%">在殺戮尖塔裡的樣子</th><th style="width:26%">玩家的感受</th><th>狐霖後室現況</th></tr></thead><tbody>
+<tr><td><b>三選一</b></td><td>每場戰鬥後從三張牌選一張，也可以都不拿</td><td>每個小決定都在塑造這局</td><td><b>缺</b>：特質開局就決定，一局中沒有挑選的過程</td></tr>
+<tr><td><b>組合效果</b></td><td>某張牌和某個遺物搭配，強度翻倍</td><td>「我發現了一個組合！」的爽感</td><td><b>缺</b>：物品和特質多半是各自獨立的數值加成</td></tr>
+<tr><td><b>精簡與取捨</b></td><td>刪掉爛牌，牌組越精越穩</td><td>「不拿」和「丟掉」也是策略</td><td><b>部分有</b>：背包格數有限，但取捨多半只是丟掉不要的東西</td></tr>
+<tr><td><b>流派自然成形</b></td><td>前幾個選擇決定往毒、力量或防禦走</td><td>每局打法不同，而且是自己選出來的</td><td><b>弱</b>：打法主要由角色決定，一局中很難轉向</td></tr>
+<tr><td><b>短期和長期的拉扯</b></td><td>拿現在就有用的牌，還是後期才發威的牌</td><td>在風險和成長之間做判斷</td><td><b>弱</b>：缺少會逐層成長的能力</td></tr>
+<tr><td><b>資訊公開</b></td><td>敵人意圖、牌的效果都寫得清清楚楚</td><td>輸了知道錯在哪，想再來一局</td><td><b>部分有</b>：會顯示檢定項目，但不顯示成功率（見建議 G）</td></tr>
+</tbody></table>
+
+<h3>7.2 沒有卡牌、但有構築感的作品（優先參考）</h3>
+<table><thead><tr><th style="width:17%">作品</th><th style="width:25%">構築感從哪裡來</th><th style="width:22%">生存感從哪裡來</th><th>值得看的地方</th></tr></thead><tbody>
+<tr><td><b>Against the Storm</b>（2023）</td><td>每局從幾個選項中挑「建築藍圖」，每年再挑一個「基石」被動</td><td>雨季循環、食物和燃料、居民的需求、逐漸升高的敵意</td><td><b>最符合「構築感＋生存」</b>：選什麼藍圖決定這局怎麼活下去，每張地圖缺的資源都不同，同樣的選擇不會每局都對。</td></tr>
+<tr><td><b>Darkest Dungeon 2</b>（2023）</td><td>技能、飾品、旅店道具，加上沿途選路</td><td>壓力（相當於理智）、補給、馬車耐久</td><td>生存旅程的節奏最成熟，構築和生存壓力綁在一起。</td></tr>
+<tr><td><b>Caves of Qud</b>（2024 年正式版）</td><td>每次升級挑選突變能力，能組出很誇張的組合</td><td>口渴；連貨幣都是水</td><td>文字量非常大、世界觀怪異，氣質和後室接近。畫面是復古風，不一定符合現代審美。</td></tr>
+<tr><td><b>Hades II</b>（2025 年正式版）</td><td>每個房間的神明祝福三選一，兩位神明的祝福可以組成「雙重祝福」</td><td>—</td><td><b>沒有卡牌的爬塔構築範本</b>：三選一、組合、流派全部用「祝福」做出來，跨局敘事也做得很好。</td></tr>
+<tr><td><b>Backpack Hero／Backpack Battles</b>（2023／2024）</td><td>背包本身就是構築：物品擺在格子裡，相鄰的物品互相加成</td><td>格子有限，帶什麼就得放棄什麼</td><td><b>和狐霖後室最容易接上</b>：後室本來就有背包格數，「背包放食物還是放武器」本身就是生存取捨。</td></tr>
+<tr><td><b>Vampire Survivors</b> 這一類（2022～）</td><td>升級時挑選武器或被動，特定組合可以進化成強化版</td><td>被大量敵人包圍，撐越久越危險</td><td>規則極簡單，組合的爽感卻很強，可以看出「進化組合」對玩家的吸引力有多大。</td></tr>
+</tbody></table>
+
+<h3>7.3 近年的卡牌構築加生存作品（次要參考）</h3>
+<table><thead><tr><th style="width:17%">作品</th><th style="width:12%">年份</th><th>值得看的地方</th><th style="width:22%">要注意的地方</th></tr></thead><tbody>
+<tr><td><b>Trials of Fire</b></td><td>2021</td><td>卡牌戰鬥加六角格大地圖：旅行會累積疲勞，要靠有限的食物休息。評測形容它「牌組再強也解決不了飢餓和繞遠路」。</td><td>前期偏難上手，文字不是強項</td></tr>
+<tr><td><b>Card Survival: Fantasy Forest</b></td><td>2025 年 2 月搶先體驗</td><td>飢餓、口渴、體力都做成卡牌，用組合卡牌的方式求生。</td><td>是生存模擬，不是一局一局的構築，節奏偏慢</td></tr>
+<tr><td><b>Annihilated</b></td><td>2026 年 11 月</td><td>視覺小說加卡牌 Roguelite：約 20 萬字的劇本、4 條主線、會影響結局的選擇、高致死率的隨機事件。上市時評價「壓倒性好評」。</td><td>剛上市，資訊只來自新聞</td></tr>
+<tr><td><b>Death Howl</b></td><td>2025 年 12 月</td><td>魂系加卡牌加格子戰術：靠死亡學會敵人的招式，再升級牌組回來打（對應建議 H）。</td><td>評價好壞參半，主要批評是節奏慢</td></tr>
+<tr><td><b>Deck of Haunts</b></td><td>2025 年 5 月</td><td>恐怖卡牌構築，有理智值；玩家扮演鬼屋，反過來嚇人。</td><td>HP 與理智兩種傷害的平衡不太穩</td></tr>
+<tr><td><b>殺戮尖塔 2</b></td><td>2026 年 3 月搶先體驗</td><td>現代爬塔的標竿，一開始就有 5 個角色，可以看現代玩家期待什麼樣的節奏和回饋。</td><td>沒有生存要素</td></tr>
+</tbody></table>
+<p class="mut">另外，第 6 章提到的 Griftlands、Inscryption（2021），以及 Book of Hours（2023）、Stacklands（2022），也算近年作品。</p>
+
+<h3>7.4 狐霖後室怎麼做出構築感（不加卡牌）</h3>
+<table><thead><tr><th style="width:18%">構築要素</th><th>做法</th><th style="width:18%">對應建議</th></tr></thead><tbody>
+<tr><td>三選一</td><td>每通過一層，或完成某些事件，就從三個特質或「異常能力」中選一個。例如在後室待久了，身體開始產生變化。</td><td>A 特質卡</td></tr>
+<tr><td>組合效果</td><td>給物品和特質加上<b>標籤</b>，例如光源、理智、杏仁水、聲音、隱匿。同一個標籤湊滿幾個就觸發額外效果，例如「隱匿 ×3：逃跑必定成功」。</td><td>新增：標籤組合</td></tr>
+<tr><td>流派自然成形</td><td>讓標籤對應幾種生存方式：「潛行避戰」「強攻開路」「交涉求生」「瘋狂流（理智越低越強）」。前幾個選擇自然會把這局推向其中一條。</td><td>E 角色招牌規則</td></tr>
+<tr><td>精簡與取捨</td><td>食物、水、武器和特殊道具搶同樣的背包格子。想湊組合就得少帶補給，構築和生存彼此拉扯。</td><td>參考 Backpack Hero</td></tr>
+<tr><td>短期和長期的拉扯</td><td>有些特質立即有用，有些要撐過幾層才會成長，例如「每過一層，感知 +1」。</td><td>A 特質卡</td></tr>
+<tr><td>讓事件吃構築</td><td>事件選項的前提條件改看<b>這局湊出來的標籤和特質</b>，而不是角色身分。構築長怎樣，就決定這局看得到哪些劇情。</td><td>A 特質卡、B 跨層呼應</td></tr>
+</tbody></table>
+<div class="box"><b>重點：</b>最後一項最關鍵。事件選項的前提條件一旦改看這局的構築，構築就直接決定玩家能走哪些路、看哪些劇情。這和 FTL 的藍色選項是同一個概念，只是換成現代的包裝。</div>
+
+<h3>7.5 如果真的要做成卡牌：讓生存狀態變成塞進牌組的卡</h3>
+<p>現代卡牌構築表現生存壓力，最常見的手法是把負面狀態變成牌組裡的廢牌，就像殺戮尖塔的「傷口」和「詛咒」。生存不再是旁邊一條慢慢下降的數值，而是直接讓你的牌變爛。</p>
+<table><thead><tr><th style="width:22%">現有系統</th><th>卡牌化的做法</th></tr></thead><tbody>
+<tr><td>理智下降</td><td>牌組被塞進「幻覺」卡：抽到時沒用，甚至有負面效果。理智越低，牌組越混亂。</td></tr>
+<tr><td>飢餓、口渴</td><td>塞進「虛弱」或「疲憊」卡，吃喝之後才能移除。</td></tr>
+<tr><td>物品</td><td>消耗品變成一次性卡牌，裝備變成持續效果。</td></tr>
+<tr><td>特質</td><td>變成類似遺物的被動，一局中可以撿到。</td></tr>
+<tr><td>事件選項</td><td>部分選項改成「打出某類卡」才能選，例如打一張感知卡來察覺陷阱。</td></tr>
+<tr><td>角色</td><td>每個角色有不同的起始牌組和一條核心機制。</td></tr>
+</tbody></table>
+<div class="box"><b>本章結論：</b>想同時有構築感和生存感，最推薦研究 <b>Against the Storm</b>（構築加生存）、<b>Hades II</b>（不用卡牌的三選一構築）和 <b>Backpack Hero</b>（背包就是構築）。三者合起來，正好是狐霖後室可以走的方向。</div>
+
+<h2 id="s8">8. 優先順序</h2>
+<table><thead><tr><th>建議</th><th>影響</th><th>開發成本</th><th>需要寫新文字</th><th>依賴</th><th>順序</th></tr></thead><tbody>
+<tr><td>A 特質卡</td><td>極高</td><td>低～中</td><td>幾乎不用</td><td>—</td><td class="n">1</td></tr>
+<tr><td>標籤組合（第 7 章）</td><td>高</td><td>中</td><td>不用</td><td>和 A 一起做</td><td class="n">1（與 A 同步）</td></tr>
+<tr><td>C 開局三選一</td><td>高</td><td>低</td><td>少量</td><td>搭配 A 效果更好</td><td class="n">2</td></tr>
+<tr><td>F 碎片獎勵發現</td><td>高</td><td>低</td><td>不用</td><td>—</td><td class="n">3</td></tr>
+<tr><td>D 每局狀況</td><td>中～高</td><td>低～中</td><td>少量</td><td>—</td><td class="n">4</td></tr>
+<tr><td>G 檢定透明與失敗分支</td><td>中</td><td>中</td><td>失敗分支需要</td><td>—</td><td class="n">5</td></tr>
+<tr><td>E 角色招牌規則</td><td>高</td><td>中～高</td><td>少量</td><td>需要先做平衡測試</td><td class="n">6</td></tr>
+<tr><td>H 死亡累積知識</td><td>中～高</td><td>中～高</td><td>NPC 對話需要</td><td>—</td><td class="n">7</td></tr>
+<tr><td>B 跨層呼應</td><td>高</td><td>中～高</td><td>大量</td><td>—</td><td class="n">8</td></tr>
+</tbody></table>
+<p class="mut">排序原則：先做「不用寫新文字就能讓現有內容活起來」的項目，寫作量大的項目放後面，分批做。</p>
+
+<h2 id="s9">9. 分階段路線圖</h2>
+<table><thead><tr><th>階段</th><th>內容</th><th>目標</th></tr></thead><tbody>
+<tr><td>第一階段：活化現有內容</td><td>A 特質卡（搭配第 7 章的三選一與標籤組合）、C 開局三選一、F 碎片獎勵發現</td><td>不必新寫劇情，就讓每局路線不同、開局變短、探索有回報，並有「越湊越強」的構築感。</td></tr>
+<tr><td>第二階段：讓選擇有取捨</td><td>D 每局狀況、G 檢定透明與失敗分支</td><td>讓背熟攻略的玩家也要每局重新判斷，失敗變成內容。</td></tr>
+<tr><td>第三階段：深化角色與敘事</td><td>E 角色招牌規則、H 死亡累積知識、B 跨層呼應</td><td>讓換角色等於換玩法，讓一局之內和跨局之間都有劇情上的連貫。</td></tr>
+</tbody></table>
+
+<h2 id="s10">10. 怎麼知道改得有沒有效</h2>
+<table><thead><tr><th>指標</th><th>意義</th><th>期望變化</th></tr></thead><tbody>
+<tr><td>每局遇到的新事件比例</td><td>重複感最直接的量化</td><td>第 10 局之後仍維持一定比例的新事件</td></tr>
+<tr><td>同一事件各選項被選的比例</td><td>如果某個選項被選超過九成，代表這個事件已經被解完</td><td>選擇分布變分散</td></tr>
+<tr><td>解鎖第一名 100 碎片角色所需的局數</td><td>解鎖經濟是否合理</td><td>明顯縮短</td></tr>
+<tr><td>每局實際抵達的層數</td><td>玩家是否撐得到新劇情</td><td>中位數提高</td></tr>
+<tr><td>特質限定選項的觸發率</td><td>建議 A 是否真的打開了被鎖住的內容</td><td>從只有對應角色才觸發，變成大多數局都會觸發幾個</td></tr>
+<tr><td>第 N 局的留存率</td><td>玩家是否還想再玩</td><td>第 5、10、20 局的留存提高</td></tr>
+</tbody></table>
+
+<h2 id="s11">11. 資料來源與限制</h2>
+<ul>
+<li>所有數字來自小幫手內建的社群攻略資料庫，不是官方資料，可能和目前版本有出入。</li>
+<li>碎片換算只計入結局給的碎片。如果遊戲還有其他碎片來源，例如每層結算，實際所需局數會比較少。</li>
+<li>沒有遊戲的實際遊玩數據，例如留存率或選項選擇分布，所以「重複感」是根據內容結構推論，不是實測。</li>
+<li>不清楚開發團隊的設計意圖和資源限制。本文的成本評估只是相對比較。</li>
+<li>第 3、6、7 章提到的其他作品，用來對照設計思路，不建議照搬它們的具體內容。</li>
+<li>這些作品的機制描述是根據我對它們的了解整理的，沒有逐一對照最新版本，細節以實際遊戲為準。</li>
+<li>第 7 章的 2025～2026 年新作（Card Survival: Fantasy Forest、Annihilated、Death Howl、Deck of Haunts、殺戮尖塔 2）我沒有玩過，描述來自以下評測與新聞，資訊截至 2026 年 12 月。</li>
+</ul>
+<h3>第 7 章參考來源</h3>
+<ul class="mut">
+<li><a href="https://pcgamer.com/trials-of-fire-review">Trials of Fire – PC Gamer</a>、<a href="https://gamingtrend.com/reviews/my-newest-obsession-trials-of-fire-review/">GamingTrend</a>、<a href="https://www.thegamer.com/trials-of-fire-review/">TheGamer</a></li>
+<li><a href="https://turnbasedlovers.com/lists/the-most-innovative-turn-based-deck-builders/">25 Best Deckbuilding Games (2026) – Turn Based Lovers</a></li>
+<li><a href="https://store.steampowered.com/app/2868860/Card_Survival_Fantasy_Forest">Card Survival: Fantasy Forest – Steam</a>、<a href="https://automaton-media.com/articles/newsjp/20250224-329433/">AUTOMATON</a></li>
+<li><a href="https://playday.one/2026/11/11/roguelite-deckbuilder-rpg-annihilated-out-now-on-steam/">Annihilated – playday</a>、<a href="https://www.gamingdebugged.com/2026/10/09/annihilated-dark-roguelite-deckbuilder/">Gaming Debugged</a></li>
+<li><a href="https://pcgamer.com/games/card-games/death-howl-review">Death Howl – PC Gamer</a>、<a href="https://www.destructoid.com/reviews/death-howl-review/">Destructoid</a>、<a href="https://avclub.com/death-howl-game-review">AV Club</a></li>
+<li><a href="https://store.steampowered.com/app/3179730/Deck_of_Haunts/">Deck of Haunts – Steam</a>、<a href="https://www.gamesear.com/you-should-try/become-the-horror-monster-in-roguelite-deckbuilder-deck-of-haunts">GamesEar</a></li>
+<li><a href="https://www.pcgamer.com/games/roguelike/slay-the-spire-2-early-access-features">Slay the Spire 2 – PC Gamer</a>、<a href="https://www.gamesradar.com/games/roguelike/slay-the-spire-but-better-roguelike-slay-the-spire-2-continues-steam-domination-with-over-6-000-overwhelmingly-positive-reviews-as-early-access-players-decree-10-10-best-game">GamesRadar</a></li>
+</ul>
+
+</main></body></html>
