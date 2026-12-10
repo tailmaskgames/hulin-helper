@@ -101,6 +101,16 @@
         if (o.route) res.routeHit.push(i);
       }
 
+      // ⑧ 委託（lib/quest.js）：接委託、推進委託、「回去找○○（交付…）」
+      const Qm = need('HulinQuest', './quest.js');
+      if (Qm && Qm.ready && settings.questCtx) {
+        const qa = Qm.optionAct(o, Object.assign({ evTitle, story: (res.story || []).slice(-4).join(' ') }, settings.questCtx));
+        if (qa) {
+          o.quest = qa;
+          if (qa.score) { o.score += qa.score; o.hits.unshift({ score: qa.score, note: qa.note, src: '委託', route: qa.score > 0, avoid: qa.score < 0 }); }
+        }
+      }
+
       // ③ 習慣學習
       o.pkind = optionKind(o);
       // ⑤ 玩法模式：逃跑避戰＝能不打就不打、盡量多走安全的樓層；戰鬥＝主動去打怪（打怪拿經驗和掉落）

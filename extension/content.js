@@ -46,6 +46,9 @@
     avoidDecimal: true, badLevels: ['管道夢境', '恐怖旅館'], autoCraft: true, autoQte: true,
     // 戰鬥時切回手動：全自動遇到戰鬥不幫忙點（照樣顯示建議），打完回到一般畫面自動接著玩
     combatManual: false,
+    // 委託：questAuto＝全自動時自動接、往委託的樓層走、做完優先交付；questRoute＝路線頁「任務目標樓層」開著
+    // quests.list：{ 委託名稱: { acc 接了沒, done:[做完的階段], src 怎麼知道的 } }（一局結束就清掉接了的）
+    questAuto: true, questRoute: false, quests: { list: {} },
     compact: true,   // 精簡模式：一行一項＋圖示、色條，理由點開才看
     build: 'solo',   // 流派：solo 單人求生／support 多人輔助／combat 戰鬥（影響購買優先度與升級配點建議）
     // 頁籤、路線速查（目標房間、手動指定的出發層、開背包時的懸浮窗）、習慣學習
@@ -84,8 +87,91 @@
   const fromLevel = () => S.routeFrom || curLevelId || '';
   // 往目標的下一步（給選項分析標 🎯 用）：同一組（出發層、目標、避開清單）只算一次
   let nextCache = { k: '', v: null };
+  // ---------- 委託（lib/quest.js）----------
+  // 委託資料（ref.json）和樓層圖都載好了才拆（拆的時候要把「Level 37」換成樓層 id）
+  const Quest = () => {
+    const Q = globalThis.HulinQuest, R = Route(), ref = globalThis.HulinRef;
+    if (!Q || !R) return null;
+    if (!Q.ready && ref && ref.quests && ref.quests.length) Q.load(ref.quests, R);
+    return Q.ready ? Q : null;
+  };
+  const questList = () => { if (!S.quests || typeof S.quests !== 'object' || !S.quests.list) S.quests = { list: {} }; return S.quests.list; };
+  const questItems = () => Object.entries(questList()).map(([t, v]) => ({ t, acc: !!v.acc, done: v.done || [] }));
+  // 委託路線開著：沒有手動設目標、手上有委託，而且按了「任務目標樓層」或全自動＋自動解委託
+  const questOn = () => !S.routeTarget && questItems().length > 0 && (S.questRoute || (S.autoPlay && S.questAuto !== false));
+  let planCache = { k: '', v: null }, questDwell = { level: '', since: 0 }, questBagAt = 0;
+  function questPlanNow() {
+    const Q = Quest(), R = Route(), from = fromLevel();
+    if (!Q || !R || !from || !R.level(from)) return null;
+    const items = questItems();
+    if (!items.length) return null;
+    const k = [from, JSON.stringify(items), (S.badLevels || []).join(',')].join('|');
+    if (planCache.k !== k) planCache = { k, v: Q.plan(from, items, R, routeOpts()) };
+    return planCache.v;
+  }
+  // 委託路線的下一站：第一站就在這一層時先留下來做；在同一層待超過 4 分鐘還沒做完（事件一直沒出現），先去下一站
+  function questStop() {
+    // 委託路線關著時不算逗留（免得開起來就立刻當成待太久）
+    if (!questOn()) { questDwell = { level: '', since: 0 }; return null; }
+    const p = questPlanNow(), from = fromLevel();
+    if (!p || !p.stops.length) return null;
+    if (questDwell.level !== from) questDwell = { level: from, since: Date.now() };
+    const s0 = p.stops[0];
+    // 跳站只挑不用先做別站的（例如還沒接到委託，不能先去做它的階段）
+    if (s0.level === from && Date.now() - questDwell.since > 240000) return p.stops.find(s => s.level !== from && !(s.deps || []).length) || s0;
+    return s0;
+  }
+  const questTarget = () => { const s = questStop(); return s ? s.level : ''; };
+  // 路線要往哪裡：手動設的目標優先，沒有就是委託路線的下一站
+  const effTarget = () => S.routeTarget || questTarget();
+  function questCtx() {
+    if (!Quest()) return null;
+    return { active: questList(), autoAccept: S.questAuto !== false, levelId: curLevelId };
+  }
+  // 記下委託的變化：qa＝lib/quest.js optionAct() 的結果（接了、推進了、交付了）
+  function questAct(qa, via) {
+    if (!qa || !qa.t || !['accept', 'advance', 'deliver'].includes(qa.act)) return;
+    const L = questList(), cur = L[qa.t];
+    if (qa.act === 'accept') {
+      L[qa.t] = Object.assign({ done: [] }, cur, { acc: true, src: via, at: Date.now() });
+      showPlay(`📜 接了委託「${qa.t}」`); logEvent('quest', '接 ' + qa.t);
+    } else if (qa.act === 'advance') {
+      const q = Quest() && Quest().get(qa.t);
+      const c = L[qa.t] || (L[qa.t] = { acc: true, done: [], src: via });
+      if (qa.stage != null && !c.done.includes(qa.stage)) c.done.push(qa.stage);
+      const st = q && q.stages.find(x => x.i === qa.stage);
+      showPlay(`📜 委託「${qa.t}」：${st ? st.label : '這一段'}做完了（不對的話到「路線」頁取消勾選）`); logEvent('quest', `${qa.t} ${st ? st.label : ''}`);
+    } else if (qa.act === 'deliver') {
+      if (!cur || qa.score <= 0) return;
+      delete L[qa.t];
+      showPlay(`📦 交付了委託「${qa.t}」`); logEvent('quest', '交付 ' + qa.t);
+    }
+    planCache.k = ''; nextCache.k = '';
+    save(); renderTab();
+  }
+  // 開背包時讀到的委託（背包左邊人物屬性區）：讀到的都算接了；有打勾的階段算做完。
+  // 讀到至少一個：之前自動記下、這次背包裡沒有的（大概交付了），移掉；你手動加的不動
+  // 回傳一句給面板的話（readSheetNow 讀完屬性時接在後面，免得被蓋掉）
+  let questRemoved = new Set();   // 你在路線頁按 ✕ 移除的：劇情裡還留著「委託：…」也不再自動記回來
+  function questFromBag(lines) {
+    const Q = Quest();
+    if (!Q) return '';
+    try { host.dataset.quest = JSON.stringify({ t: Date.now(), lines: lines.map(l => l.text) }); } catch (e) {}
+    const found = Q.readBag(lines);
+    if (!found.length) return '背包裡沒讀到委託';
+    const L = questList(), names = found.map(f => f.t);
+    for (const t of Object.keys(L)) if (L[t].acc && L[t].src !== 'manual' && !names.includes(t)) delete L[t];
+    for (const f of found) {
+      const c = L[f.t] || {};
+      L[f.t] = Object.assign({}, c, { acc: true, done: Array.from(new Set((c.done || []).concat(f.done))), src: c.src === 'manual' ? 'manual' : 'bag', at: Date.now() });
+      questRemoved.delete(f.t);
+    }
+    planCache.k = ''; nextCache.k = '';
+    save(); renderTab();
+    return '背包裡的委託：' + names.join('、');
+  }
   function routeNextNow() {
-    const R = Route(), from = fromLevel(), to = S.routeTarget;
+    const R = Route(), from = fromLevel(), to = effTarget();
     if (!R || !from || !to || from === to) return null;
     const k = [from, to, (S.badLevels || []).join(','), S.avoidDecimal].join('|');
     if (nextCache.k !== k) nextCache = { k, v: R.nextHops(from, to, routeOpts()) };
@@ -160,7 +246,7 @@
   }
   const learnEnv = () => ({ vitals: vitals || {}, has: learnHas() });
   const advCtx = () => Object.assign({}, S, { vitals, usedSkills: skillUse, skillMenuShut, prevKind: lastRes && lastRes.kind,
-    seen: SEEN, novel: NOVEL, fleeScrolled: Date.now() - fleeScrollAt < 6000, learn: learnM(), has: learnM() ? learnHas() : null, fleeAt: learnM() ? Learn().fleeAt(LM) : undefined, routeNext: routeNextNow() });
+    seen: SEEN, novel: NOVEL, fleeScrolled: Date.now() - fleeScrollAt < 6000, learn: learnM(), has: learnM() ? learnHas() : null, fleeAt: learnM() ? Learn().fleeAt(LM) : undefined, routeNext: routeNextNow(), questCtx: questCtx() });
   // 記下這一步選了什麼（一局結束時回頭看）：i＝lastRes.options 的第幾個
   function logStep(i) {
     const L = Learn();
@@ -432,6 +518,7 @@
         <label class="ck"><input type="checkbox" id="autoCraft"><span>自動合成划算的配方</span></label>
         <label class="ck"><input type="checkbox" id="autoQte"><span>遇到 QTE 自動按（提示模式也會按）</span></label>
         <label class="ck"><input type="checkbox" id="autoLoop"><span>結束後自動開下一局</span></label>
+        <label class="ck"><input type="checkbox" id="questAuto"><span>自動解委託<div class="hint">看到委託就接、往委託的樓層走、做完優先選「回去找○○（交付）」。</div></span></label>
         <label class="ck"><input type="checkbox" id="combatManual"><span>戰鬥時切回手動<div class="hint">戰鬥中不幫你點，照樣顯示建議；打完回到一般畫面就自動接著玩。</div></span></label>
         <label class="ck"><input type="checkbox" id="dangerPause"><span>危險時暫停，切回提示</span></label>
         <div class="hint sub">體力 ≤ <input type="number" id="dangerHp" min="0" max="90">%　理智 ≤ <input type="number" id="dangerSan" min="0" max="90">%　畫面 <input type="number" id="stuckSec" min="30" max="1800" step="30"> 秒沒變</div>
@@ -521,7 +608,7 @@
   }
   const sameRoute = (a, b) => a && b && a.steps.length === b.steps.length && a.steps.every((x, i) => x.to === b.steps[i].to && x.edge.ev === b.steps[i].edge.ev && x.edge.oi === b.steps[i].edge.oi);
   function routesNow() {
-    const R = Route(), from = fromLevel(), to = S.routeTarget;
+    const R = Route(), from = fromLevel(), to = effTarget();
     if (!R || !from || !to || !R.level(from) || !R.level(to)) return null;
     return { from, to, fast: R.route(from, to, Object.assign({ mode: 'fast' }, routeOpts())), safe: R.route(from, to, Object.assign({ mode: 'safe' }, routeOpts())) };
   }
@@ -538,19 +625,68 @@
     return h;
   }
   function setTarget(id, quest) {
-    S.routeTarget = id || ''; S.routeQuest = quest || ''; floatShut = false; save();
+    S.routeTarget = id || ''; S.routeQuest = quest || ''; floatShut = false;
+    if (id) S.questRoute = false;   // 手動設了目標：委託路線先關掉
+    save();
     if (lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
     renderTab(); updateFloat();
+  }
+  const lvShortId = id => { const R = Route(), lv = R && R.level(id); return lv ? lv.label.replace(/^Level\s*/, 'L').replace(/\s*·.*$/, '') : id; };
+  // 路線頁的委託區：手上的委託（階段可以點來打勾）、加入委託的清單
+  function renderQuests(R) {
+    const Q = Quest();
+    $('rtQGo').classList.toggle('pri', !!S.questRoute);
+    $('rtQGo').textContent = S.questRoute ? '任務目標樓層：開' : '任務目標樓層';
+    if (!Q) { $('rtQList').innerHTML = '<div class="hint">委託資料載入中…</div>'; return; }
+    const L = questList(), names = Object.keys(L);
+    $('rtQSub').textContent = names.length ? `${names.length} 個` : '';
+    $('rtQList').innerHTML = names.length ? names.map(t => {
+      const q = Q.get(t), v = L[t];
+      if (!q) return '';
+      const done = v.done || [];
+      const st = q.stages.map(x => `<span class="chip${done.includes(x.i) ? ' gold' : ''}" data-qt="${esc(t)}" data-qs="${x.i}" title="${esc(x.text)}（點一下切換做完／沒做完）">${done.includes(x.i) ? '✔' : '○'} ${esc(x.label.replace(/^\d+\s*·\s*/, ''))}${x.levels.length ? '：' + esc(x.levels.map(lvShortId).join('／')) : ''}</span>`).join('');
+      return `<div class="qrow" style="margin:6px 0"><div><b>${esc(t)}</b> <span class="chip${v.acc ? '' : ' red'}" data-qacc="${esc(t)}" title="點一下切換">${v.acc ? '已接' : '還沒接'}</span> <span class="chip" data-qx="${esc(t)}" title="移除這個委託">✕</span></div><div class="chips">${st}</div></div>`;
+    }).join('') : `<div class="hint">還沒有委託。${S.questAuto !== false ? '全自動會自動接；' : ''}也可以從下面加入，或按「從背包讀委託」。</div>`;
+    if (!$('rtQAdd').firstChild) $('rtQAdd').innerHTML = Q.all().map(q => `<span class="chip" data-qadd="${esc(q.t)}" title="${esc(q.goal)}">${'★'.repeat(Math.min(5, q.stars))} ${esc(q.t)}</span>`).join('');
+  }
+  // 委託路線：每一站在哪一層、做什麼；第一段怎麼走（下面接 routeCards）
+  function questPlanHtml(R) {
+    const Q = Quest();
+    if (!Q) return '';
+    if (!questItems().length) return '<div class="hint">「任務目標樓層」開著，但手上沒有委託：從上面加入，或按「從背包讀委託」。</div>';
+    if (!fromLevel()) return '<div class="warnbox">還不知道你在哪一層。進遊戲分析一次，或手動填出發的樓層。</div>';
+    const p = questPlanNow(), cur = questStop();
+    if (!p) return '';
+    const IC = { accept: '📜', stage: '🎯', deliver: '📦' };
+    let h = `<div class="card"><h5>🗺 委託路線<span class="sub">${p.stops.length} 站</span></h5>`;
+    p.stops.forEach((s, k) => {
+      const q = Q.get(s.t), lv = R.level(s.level);
+      const what = s.kind === 'accept' ? `接「${s.t}」：${q.accept.event ? `事件「${q.accept.event}」` : `找${q.giver}`}`
+        : s.kind === 'deliver' ? `交付「${s.t}」：遇到「${s.back || '回去找委託人'}」就選，沒遇到就走回這一層`
+        : `「${s.t}」${s.stage.label}：${cut(s.stage.text.replace(/；?執行事件尚未接入.*$/, '').replace(/；?相關事件為.*$/, ''), 40)}`;
+      const bits = [];
+      if (s.alts.length) bits.push('也可以在 ' + s.alts.map(lvShortId).join('、'));
+      if (s.noRoute) bits.push('⚠ 攻略裡找不到過去的路');
+      else bits.push(k === 0 && s.cost === 0 ? '就在這一層' : `路程 ${s.cost}`);
+      h += `<div class="step"><span class="no">${k + 1}</span><div><div class="to">${IC[s.kind]} ${esc(lv ? lv.label : s.level)}${lvBadge(lv)}${cur === s ? ' <span class="chip gold">下一站</span>' : ''}</div><div class="how">${esc(what)}</div><div class="bits">${esc(bits.join('；'))}</div></div></div>`;
+    });
+    for (const n of p.notes) h += `<div class="bits">・${esc(n)}</div>`;
+    h += '<div class="bits">階段不限順序，每段挑最近的那一層。這一層待了 4 分鐘還沒做完，會先去下一站。</div></div>';
+    if (cur && cur.level !== fromLevel()) h += routeCards(false);
+    return h;
   }
   // 路線頁：輸入框只建一次（重畫時不會掉游標），其他部分重畫
   function renderRoute() {
     const v = $('vRoute'), R = Route();
     if (!R) { v.innerHTML = `<div class="hint">${guideErr ? '攻略資料庫載入失敗：' + esc(guideErr) : '攻略資料庫載入中…'}</div>`; return; }
     if (!$('rtTo')) {
-      v.innerHTML = `<div class="card"><h5>想去哪裡</h5>
+      v.innerHTML = `<div class="card"><h5>📜 委託<span class="sub" id="rtQSub"></span></h5>
+        <div class="acts"><button id="rtQGo" title="依手上的委託和目前的樓層，排出把委託做完的路線">任務目標樓層</button><button id="rtQBag" title="按 B 開背包，讀左邊人物屬性區的委託">從背包讀委託</button></div>
+        <div id="rtQList"></div>
+        <details class="fold" data-k="qadd"><summary>＋ 加入委託（還沒接的會先排去接）</summary><div class="chips" id="rtQAdd"></div></details></div>
+        <div class="card"><h5>想去哪裡</h5>
         <input class="inp" id="rtTo" placeholder="層號或名稱：37、0.5、停車">
-        <div class="chips" id="rtSug"></div><div id="rtGoal"></div>
-        <details class="fold" data-k="quests"><summary>從委託挑</summary><div class="chips" id="rtQuests"></div></details></div>
+        <div class="chips" id="rtSug"></div><div id="rtGoal"></div></div>
         <div class="card"><h5>從哪裡出發<span class="sub" id="rtAuto"></span></h5>
         <input class="inp" id="rtFrom" placeholder="空白＝目前的樓層"><div class="chips" id="rtFromSug"></div></div>
         <div id="rtOut"></div>
@@ -567,18 +703,37 @@
       $('rtFloat').onchange = () => { S.routeFloat = $('rtFloat').checked; save(); updateFloat(); };
       $('rtGoal').onclick = e => { if (e.target.closest('[data-clear]')) setTarget(''); };
       $('rtAuto').parentNode.parentNode.addEventListener('click', e => { if (e.target.closest('[data-auto]')) { S.routeFrom = ''; save(); setTarget(S.routeTarget, S.routeQuest); } });
-      $('rtQuests').onclick = e => { const c = e.target.closest('.chip'); if (c) setTarget(c.dataset.id, c.dataset.q); };
+      const questChanged = () => { planCache.k = ''; nextCache.k = ''; save(); if (lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); } renderTab(); updateFloat(); };
+      $('rtQGo').onclick = () => { S.questRoute = !S.questRoute; if (S.questRoute) { S.routeTarget = ''; S.routeQuest = ''; } questChanged(); };
+      $('rtQBag').onclick = () => readSheetNow(true);
+      $('rtQAdd').onclick = e => {
+        const c = e.target.closest('[data-qadd]'); if (!c) return;
+        const L = questList();
+        if (!L[c.dataset.qadd]) L[c.dataset.qadd] = { acc: false, done: [], src: 'manual', at: Date.now() };
+        S.questRoute = true; S.routeTarget = ''; S.routeQuest = '';
+        questChanged();
+      };
+      $('rtQList').onclick = e => {
+        const L = questList();
+        const x = e.target.closest('[data-qx]'), a = e.target.closest('[data-qacc]'), st = e.target.closest('[data-qs]');
+        if (x) { delete L[x.dataset.qx]; questRemoved.add(x.dataset.qx); }
+        else if (a && L[a.dataset.qacc]) L[a.dataset.qacc].acc = !L[a.dataset.qacc].acc;
+        else if (st && L[st.dataset.qt]) {
+          const d = L[st.dataset.qt].done || (L[st.dataset.qt].done = []), i = Number(st.dataset.qs), k = d.indexOf(i);
+          if (k >= 0) d.splice(k, 1); else d.push(i);
+          L[st.dataset.qt].acc = true;
+        } else return;
+        questChanged();
+      };
     }
     $('rtFloat').checked = S.routeFloat !== false;
     const cur = R.level(curLevelId), man = R.level(S.routeFrom);
     $('rtAuto').innerHTML = man ? `${esc(man.label)} <span class="chip" data-auto="1">改回自動</span>` : cur ? `目前：${esc(cur.label)}` : '還沒讀到樓層';
     const tg = R.level(S.routeTarget);
     $('rtGoal').innerHTML = tg ? `<div class="chips"><span class="chip gold" data-clear="1" title="點一下取消目標">🎯 ${esc(tg.label)}${lvBadge(tg)}${S.routeQuest ? `　<span class="dim">委託「${esc(S.routeQuest)}」</span>` : ''} <span class="x">✕</span></span></div>` : '<div class="hint" style="margin-top:5px">輸入後按 Enter，或點建議。</div>';
-    const qs = (globalThis.HulinRef && globalThis.HulinRef.quests) || [];
-    if (!$('rtQuests').firstChild && qs.length) {
-      $('rtQuests').innerHTML = qs.map(q => (q.lv || []).map(l => { const id = R.idOf(String(l).replace(/^Level/i, 'Level ')); return id ? `<span class="chip" data-id="${esc(id)}" data-q="${esc(q.t)}" title="${esc((q.goal || []).join('；'))}">${'★'.repeat(Math.min(5, Number(q.stars) || 0))} ${esc(q.t)} → ${esc(R.level(id).label)}</span>` : ''; }).join('')).join('') || '<span class="hint">委託資料沒有寫樓層</span>';
-    }
+    renderQuests(R);
     let h = '';
+    if (!S.routeTarget && (S.questRoute || questOn())) h += questPlanHtml(R);
     if (tg && !fromLevel()) h = '<div class="warnbox">還不知道你在哪一層。進遊戲分析一次，或手動填出發的樓層。</div>';
     else if (tg) h = routeCards(false);
     if (tg) {
@@ -708,10 +863,11 @@
   // ---------- 開背包時的懸浮窗：往目標怎麼走 ----------
   function updateFloat() {
     const el = $('rf');
-    const show = invOpen && !floatShut && S.visible && S.routeFloat !== false && !!S.routeTarget && !!Route();
+    const show = invOpen && !floatShut && S.visible && S.routeFloat !== false && !!Route() && !!effTarget();
     if (!show) { el.classList.add('hidden'); return; }
-    const R = Route(), tg = R.level(S.routeTarget), fr = R.level(fromLevel());
-    let h = `<div>🎯 <b>${esc(tg ? tg.label : '')}</b>${S.routeQuest ? `　<span class="dim">委託「${esc(S.routeQuest)}」</span>` : ''}</div>`;
+    const R = Route(), tg = R.level(effTarget()), fr = R.level(fromLevel()), qs = S.routeTarget ? null : questStop();
+    const qWhat = qs ? `　<span class="dim">委託「${esc(qs.t)}」${qs.kind === 'accept' ? '接取' : qs.kind === 'deliver' ? '交付' : esc(qs.stage.label)}</span>` : '';
+    let h = `<div>🎯 <b>${esc(tg ? tg.label : '')}</b>${qWhat || (S.routeQuest ? `　<span class="dim">委託「${esc(S.routeQuest)}」</span>` : '')}</div>`;
     h += fr ? `<div class="dim">📍 現在：${esc(fr.label)}</div>` + routeCards(true) : '<div class="warnbox">還不知道你在哪一層，關掉背包分析一次。</div>';
     $('rfb').innerHTML = h;
     const C = layout().canvas, pos = S.floatPos;
@@ -992,6 +1148,7 @@
         }
         if (o.avoid) mk += `<span class="mk bad" title="避開清單：${esc(o.avoid.join('、'))}">🚫</span>`;
         if (o.route) mk += '<span class="mk" title="往目標房間的路上">🎯</span>';
+        if (o.quest && o.quest.score > 0) mk += `<span class="mk" title="${esc(o.quest.note)}">${o.quest.act === 'deliver' ? '📦' : '📜'}</span>`;
         const hit = (o.hits || []).filter(x => !x.avoid && !x.route).sort((a, b) => (b.seen ? 9 : b.wiki ? 8 : Math.abs(b.score)) - (a.seen ? 9 : a.wiki ? 8 : Math.abs(a.score)))[0];
         if (hit) mk += `<span class="mk" title="${esc(hitText(hit))}">${hit.seen ? '📝' : hit.wiki ? '📘' : hit.learn ? '📈' : hit.dest ? '🚪' : hit.score > 0 ? '✅' : '⚠️'}</span>`;
         let right = '';
@@ -1149,7 +1306,16 @@
     return createImageBitmap(c);
   }
   // 你自己點了遊戲畫面（或 🤖 點了）→ 畫面要變了，先把舊標籤拿掉
-  window.addEventListener('pointerdown', e => { if (!e.composedPath().includes(host)) { try { noteUserPick(e); } catch (err) {} clearOverlay(); } }, true);
+  window.addEventListener('pointerdown', e => { if (!e.composedPath().includes(host)) { try { noteUserPick(e); } catch (err) {} try { noteQuestPick(e); } catch (err) {} clearOverlay(); } }, true);
+  // 自己點了委託選項（接委託、推進、交付）：記到委託清單
+  function noteQuestPick(e) {
+    const r = lastRes;
+    if (!e.isTrusted || !r || !r.options || !r.options.length || ['vote', 'continue', 'shop', 'unknown', 'combat'].includes(r.kind)) return;
+    const C = layout().canvas;
+    if (e.clientX > C.x + C.w * 0.66) return;
+    const o = r.options.find(x => x.yt != null && e.clientY >= x.yt - 6 && e.clientY <= x.yb + 6);
+    if (o && o.quest) questAct(o.quest, 'manual');
+  }
   // 你自己點了哪個選項（全自動送的點擊不是 isTrusted，不會算進來）：同一個畫面只記一次
   function noteUserPick(e) {
     const L = Learn(), r = lastRes;
@@ -1214,6 +1380,7 @@
     $('autoCraft').checked = S.autoCraft !== false;
     $('autoQte').checked = S.autoQte !== false;
     $('combatManual').checked = !!S.combatManual;
+    $('questAuto').checked = S.questAuto !== false;
     for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) $(k).value = S[k];
     $('runsTxt').textContent = runs.length ? `${runs.length} 局` : '還沒有紀錄';
   }
@@ -1610,7 +1777,7 @@
     if (busy) { await sleep(300); if (busy) return; }
     busy = true;
     cancelPending();
-    let rows = null;
+    let rows = null, questNote = '';
     try {
       showPlay('📋 讀取角色屬性：打開背包…');
       await gameKey('b', 'KeyB', 66);
@@ -1636,6 +1803,13 @@
         rows = Adv.parseSheet(ls);
         try { host.dataset.sheet = JSON.stringify({ t: Date.now(), attempt, reg: !!reg, lines: ls.map(l => l.squares + '|' + l.text), ok: !!rows }); } catch (e) {}
       }
+      // 背包開著：順便讀左邊人物屬性區的委託（整個左半邊多讀一次）
+      if (opened && Quest()) {
+        try {
+          const bq = await captureBitmap(true);
+          if (bq) { try { questNote = questFromBag(await globalThis.HulinOcr.ocrRegion(bq, layout(), { x0: 0.02, x1: 0.42, y0: 0.06, y1: 0.98 }, { base: chrome.runtime.getURL(''), maxLines: 60 })); } finally { bq.close(); } }
+        } catch (e) { console.warn('[後室小幫手] 讀委託', e); }
+      }
       // 背包開著：順便讀身上的裝備和背包裡的東西（商店優先度要用）
       if (opened && globalThis.HulinShop && globalThis.HulinShop.ready) {
         try { const inv = await readInvWhileOpen(); if (inv) { const keep = Object.assign({}, inv); delete keep.rowsAt; noteInv(S.inv && similarName(S.invFor, S.charName) ? S.inv : null, keep); S.inv = keep; S.invAt = Date.now(); S.invFor = S.charName || ''; save(); } } catch (e) {}
@@ -1649,10 +1823,10 @@
         S.learned = Object.assign({}, S.learned, rows);
         if (S.charName) S.learnedFor = S.charName;
         save();
-        showPlay('📋 已從背包讀到屬性：' + STATS.map(k => `${k}${rows[k] >= 0 ? '+' : ''}${rows[k]}`).join(' '));
+        showPlay('📋 已從背包讀到屬性：' + STATS.map(k => `${k}${rows[k] >= 0 ? '+' : ''}${rows[k]}`).join(' ') + (questNote ? '。📜 ' + questNote : ''));
         setTimeout(() => { if (/^📋 已從背包/.test(playMsg)) showPlay(''); }, 5000);
       } else {
-        showPlay('📋 讀不到屬性' + (opened ? '（背包有開，但看不清楚）' : '（背包沒有打開；聊天框在打字時按 B 不會開背包）') + '。可以在 ⚙ 按「讀取角色屬性」再試一次。');
+        showPlay('📋 讀不到屬性' + (opened ? '（背包有開，但看不清楚）' : '（背包沒有打開；聊天框在打字時按 B 不會開背包）') + '。可以在 ⚙ 按「讀取角色屬性」再試一次。' + (questNote ? '📜 ' + questNote : ''));
       }
     } catch (e) {
       showPlay('📋 讀取屬性失敗：' + String((e && e.message) || e));
@@ -2431,6 +2605,7 @@
       }
       showPlay(`🤖 已點：${p.t.title}`);
       logEvent('pick', p.t.title);
+      { const po = (lastRes.options || []).find(o => o.title === p.t.title && (p.t.y == null || o.y === p.t.y)); if (po && po.quest) questAct(po.quest, 'auto'); }
       if (!['vote', 'continue', 'shop', 'unknown'].includes(lastRes.kind)) { const pi = lastRes.options.findIndex(o => o.title === p.t.title && (p.t.y == null || o.y === p.t.y)); logStep(pi); startObs(pi); }
       if (p.t.skill) skillUse[p.t.skill] = (skillUse[p.t.skill] || 0) + 1;
       // 技能清單：按了「返回」或已經開過兩次 → 這場不再開（避免「技能→返回→技能」一直循環）
@@ -2474,6 +2649,12 @@
         readSheetNow(false);
         return;
       }
+    }
+    // 委託：劇情寫「接下了委託／新的委託」→ 記下來；全自動時劇情提到委託、目標完成 → 開背包看委託進度（3 分鐘最多一次）
+    if (inGame && Quest() && lastRes && lastRes.story) {
+      const st = lastRes.story.slice(-6).join(' ');
+      if (/接下了?委託|接受了?委託|新的委託|委託[：:]/.test(st)) { const q = Quest().find(st, 0.8); if (q && !questRemoved.has(q.t) && !(questList()[q.t] && questList()[q.t].acc)) questAct({ act: 'accept', t: q.t }, 'story'); }
+      if (S.autoPlay && S.questAuto !== false && lastRes.kind === 'choice' && !busy && Date.now() - questBagAt > 180000 && /委託|目標完成|交付/.test(st)) { questBagAt = Date.now(); readSheetNow(false); return; }
     }
     // 建角色的「開局裝備」：清單開著就自動挑；還沒開就先按「挑選開局裝備（還剩 N 點）」。每次建角色只做一輪
     if (lastRes && lastRes.level) { gearRounds = 0; gearHave = {}; }   // 真的進到樓層才算這輪建角色結束
@@ -3146,6 +3327,7 @@
   }
   function endRun(reason, resultText) {
     if (!curRun) return;
+    { const L = questList(); for (const t of Object.keys(L)) if (L[t].acc) delete L[t]; else L[t].done = []; planCache.k = ''; nextCache.k = ''; save(); }
     curRun.end = Date.now();
     curRun.reason = reason;
     if (resultText) {
@@ -3211,7 +3393,7 @@
     return h;
   }
   function runsText() {
-    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成', seen: '實戰', break: '武器壞了', stat: '加點', qte: 'QTE', novel: '新房間' };
+    const KN = { floor: '樓層', pick: '選', buy: '買', pause: '暫停', use: '用道具', craft: '合成', seen: '實戰', break: '武器壞了', stat: '加點', qte: 'QTE', novel: '新房間', quest: '委託' };
     return runs.map(r => runLine(r) + '\n' + r.ev.map(e => `  ${fmtT(e.t)} ${KN[e.k] || e.k}：${e.s}`).join('\n') + (r.result ? '\n  結算：' + r.result : '')).join('\n\n');
   }
 
@@ -3281,6 +3463,7 @@
     S.autoCraft = $('autoCraft').checked;
     S.autoQte = $('autoQte').checked;
     S.combatManual = $('combatManual').checked;
+    S.questAuto = $('questAuto').checked;
     for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) S[k] = Math.max(0, Math.min(95, Number($(k).value) || 0));
     save(); setOpen = false; applyLayout();
     if (lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }

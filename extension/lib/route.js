@@ -161,6 +161,11 @@
     let c = 1 / Math.max(0.1, e.w) + kc * (o.mode === 'safe' ? 2.5 : 1) + reqCost(e.req);
     const lv = LV[e.to];
     if (isAvoided(lv, o.avoid)) c += o.mode === 'safe' ? 8 : 3;
+    // quest：委託路線＝照最快的算，但避開清單和危險度極高的層還是盡量繞開（就算繞遠一點）
+    if (o.mode === 'quest') {
+      if (isAvoided(lv, o.avoid)) c += 5;
+      if (/極高|极高/.test(lv.danger || '')) c += 6;
+    }
     if (o.mode === 'safe') {
       c += DANGER_COST[lv.danger] || 0;
       if (o.avoidDecimal !== false && /\./.test(lv.num)) c += 0.6;
@@ -202,6 +207,29 @@
       steps.unshift({ from: p.u, to: v, edge: p.e, alts: all.filter(e => e !== p.e && !(e.ev === p.e.ev && e.oi === p.e.oi)).slice(0, 4) });
     }
     return { steps, hops: steps.length, cost: Math.round(dist[to] * 10) / 10 };
+  }
+
+  // 從 from 到每一層的花費（委託排停靠點順序用）：{ 層 id: 花費 }，到不了的層不列
+  function dists(from, opts) {
+    const o = Object.assign({ mode: 'fast' }, opts || {});
+    if (!LV[from]) return {};
+    const dist = { [from]: 0 }, done = new Set();
+    const commonBest = {};
+    for (const c of COMMON) { const k = edgeCost(c, o); if (commonBest[c.to] == null || k < commonBest[c.to]) commonBest[c.to] = k; }
+    for (;;) {
+      let u = null;
+      for (const k in dist) if (!done.has(k) && (u === null || dist[k] < dist[u])) u = k;
+      if (u === null) break;
+      done.add(u);
+      const best = Object.assign({}, commonBest);
+      for (const e of OUT[u] || []) { if (e.to === u) continue; const c = edgeCost(e, o); if (best[e.to] == null || c < best[e.to]) best[e.to] = c; }
+      for (const v in best) {
+        if (v === u || done.has(v)) continue;
+        const nd = dist[u] + best[v];
+        if (dist[v] == null || nd < dist[v]) dist[v] = nd;
+      }
+    }
+    return dist;
   }
 
   // 目標層的所有直達入口（哪一層、哪個事件、哪個選項），依可靠度排
@@ -261,7 +289,7 @@
     return { how, bits, sign: e.sign || '' };
   }
 
-  const api = { load, dump, loadDump, addWiki, route, entrances, exitsOf, findLevels, nextHops, describe, parseDests, idOf, isAvoided, level: id => LV[id] || null, get ready() { return !!DB; } };
+  const api = { load, dump, loadDump, addWiki, route, dists, entrances, exitsOf, findLevels, nextHops, describe, parseDests, idOf, isAvoided, level: id => LV[id] || null, get ready() { return !!DB; } };
   root.HulinRoute = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

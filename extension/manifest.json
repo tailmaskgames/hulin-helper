@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "狐霖後室小幫手（OCR 建議）",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "minimum_chrome_version": "114",
   "description": "讀取《狐霖的後室 RPG》畫面上的選項，計算檢定成功率，並依本機攻略資料庫（選項結果、去向）與實戰經驗給建議。",
   "permissions": [
@@ -51,6 +51,7 @@
         "lib/guide.js",
         "lib/shop.js",
         "lib/route.js",
+        "lib/quest.js",
         "lib/causes.js",
         "lib/learn.js",
         "lib/wiki.js",
