@@ -44,6 +44,8 @@
     // 自動用道具：全自動時 HP／理智／飢餓／口渴低於 N% 就開背包吃、喝、用（一般選項畫面才做，戰鬥中不做）
     autoUse: true, useHp: 50, useSan: 50, useFood: 30, useWater: 30, bought: {},
     avoidDecimal: true, badLevels: ['管道夢境', '恐怖旅館'], autoCraft: true, autoQte: true,
+    // 戰鬥時切回手動：全自動遇到戰鬥不幫忙點（照樣顯示建議），打完回到一般畫面自動接著玩
+    combatManual: false,
     compact: true,   // 精簡模式：一行一項＋圖示、色條，理由點開才看
     build: 'solo',   // 流派：solo 單人求生／support 多人輔助／combat 戰鬥（影響購買優先度與升級配點建議）
     // 頁籤、路線速查（目標房間、手動指定的出發層、開背包時的懸浮窗）、習慣學習
@@ -430,6 +432,7 @@
         <label class="ck"><input type="checkbox" id="autoCraft"><span>自動合成划算的配方</span></label>
         <label class="ck"><input type="checkbox" id="autoQte"><span>遇到 QTE 自動按（提示模式也會按）</span></label>
         <label class="ck"><input type="checkbox" id="autoLoop"><span>結束後自動開下一局</span></label>
+        <label class="ck"><input type="checkbox" id="combatManual"><span>戰鬥時切回手動<div class="hint">戰鬥中不幫你點，照樣顯示建議；打完回到一般畫面就自動接著玩。</div></span></label>
         <label class="ck"><input type="checkbox" id="dangerPause"><span>危險時暫停，切回提示</span></label>
         <div class="hint sub">體力 ≤ <input type="number" id="dangerHp" min="0" max="90">%　理智 ≤ <input type="number" id="dangerSan" min="0" max="90">%　畫面 <input type="number" id="stuckSec" min="30" max="1800" step="30"> 秒沒變</div>
         <label class="ck"><input type="checkbox" id="autoUse"><span>自動吃喝、用道具</span></label>
@@ -1210,6 +1213,7 @@
     $('autoUse').checked = S.autoUse !== false;
     $('autoCraft').checked = S.autoCraft !== false;
     $('autoQte').checked = S.autoQte !== false;
+    $('combatManual').checked = !!S.combatManual;
     for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) $(k).value = S[k];
     $('runsTxt').textContent = runs.length ? `${runs.length} 局` : '還沒有紀錄';
   }
@@ -2379,8 +2383,23 @@
 
   function cancelPending() { if (pending) { clearTimeout(pending.timer); clearInterval(pending.tick); pending = null; } }
 
+  // 戰鬥時切回手動（⚙ →「全自動」）：全自動＋這個選項＋現在是戰鬥畫面 → 不點，交給玩家
+  let combatHeld = false, combatNotifyAt = 0;
+  const combatHold = () => !!(S.autoPlay && S.combatManual && lastRes && lastRes.kind === 'combat');
+
   function maybePlay() {
-    if (!S.autoPlay || !lastRes) { cancelPending(); if (/^🤖/.test(playMsg)) showPlay(''); return; }
+    if (!S.autoPlay || !lastRes) { cancelPending(); combatHeld = false; if (/^🤖|^⚔ 戰鬥中/.test(playMsg)) showPlay(''); return; }
+    if (combatHold()) {
+      cancelPending();
+      if (!combatHeld) {
+        combatHeld = true;
+        // 讀錯一兩張畫面會「進出戰鬥」好幾次：1 分鐘內只通知一次
+        if (Date.now() - combatNotifyAt > 60000) { combatNotifyAt = Date.now(); notify('⚔ 後室小幫手：戰鬥中', '請自己操作，打完會自動接著玩'); }
+      }
+      showPlay('⚔ 戰鬥中，請自己操作（打完會自動接著全自動）');
+      return;
+    }
+    if (combatHeld) { combatHeld = false; lastProgressAt = Date.now(); if (/^⚔ 戰鬥中/.test(playMsg)) showPlay(''); }
     const t = pickTarget(lastRes);
     const sig = sigOf(lastRes);
     if (!t.title) { cancelPending(); showPlay('🤖 這個畫面不點：' + t.why); return; }
@@ -3075,6 +3094,8 @@
   // HP／理智太低：連續兩次量到才算（免得一次量錯就停）
   function checkDanger() {
     if (!S.autoPlay || S.dangerPause === false || !vitals || Date.now() - vitals.at > 5000 || !inGameNow()) return false;
+    // 戰鬥交給玩家自己打時不暫停（暫停會切回提示，打完就不會自動接著玩）；打完還是太低，回到一般畫面再照常處理
+    if (combatHold()) { dangerN = 0; return false; }
     const hp = vitals.hp, san = vitals.san;
     const lowHp = hp != null && hp * 100 <= S.dangerHp, lowSan = san != null && san * 100 <= S.dangerSan;
     if (!lowHp && !lowSan) {
@@ -3097,7 +3118,8 @@
 
   // 畫面很久沒變（點不到、卡在某個視窗）：暫停叫人
   function checkStuck() {
-    if (!S.autoPlay || S.dangerPause === false || document.visibilityState !== 'visible') { lastProgressAt = Date.now(); return false; }
+    // 戰鬥交給玩家自己打：想多久都行，不算卡住
+    if (!S.autoPlay || S.dangerPause === false || document.visibilityState !== 'visible' || combatHold()) { lastProgressAt = Date.now(); return false; }
     const sec = Math.max(30, Number(S.stuckSec) || 180);
     if (Date.now() - lastProgressAt < sec * 1000) return false;
     lastProgressAt = Date.now();
@@ -3258,6 +3280,7 @@
     S.autoUse = $('autoUse').checked;
     S.autoCraft = $('autoCraft').checked;
     S.autoQte = $('autoQte').checked;
+    S.combatManual = $('combatManual').checked;
     for (const k of ['useHp', 'useSan', 'useFood', 'useWater']) S[k] = Math.max(0, Math.min(95, Number($(k).value) || 0));
     save(); setOpen = false; applyLayout();
     if (lastRaw) { lastRes = Adv.analyze(lastRaw.main, lastRaw.header, advCtx()); render(); }
