@@ -225,21 +225,52 @@
   }
 
   // 背包左邊（人物屬性區）讀到的幾行字 → 看到哪些委託、哪些階段打了勾
+  // 實際畫面（2026-12 截圖）：「委託」標題 →「★☆☆☆☆ 委託名稱」→ 目標說明（就是資料裡的 goal，可能折成兩行）
+  // →「投票放棄「委託名稱」」按鈕 →「屬性」標題。只讀「委託」到「屬性」中間那一段，屬性和能力說明不會被誤認
+  const GENERIC_GOAL = /按下列階段目標完成/;
+  function bagBlock(ls) {
+    const hd = ls.findIndex(l => /^委[託托讬]$/.test(squash(l)));
+    if (hd < 0) return ls;
+    let end = ls.length;
+    for (let j = hd + 1; j < ls.length; j++) if (/^[屬属]性$|^特殊能力$|^力量/.test(squash(ls[j]))) { end = j; break; }
+    return ls.slice(hd + 1, Math.min(end, hd + 1 + 24));
+  }
+  // 名稱讀壞了：用目標說明認（只認寫得很具體的說明，「按下列階段目標完成」這種大家都一樣的不算）
+  function findByGoal(text) {
+    let best = null, bs = 0;
+    for (const q of LIST) {
+      if (!q.goal || GENERIC_GOAL.test(q.goal) || squash(q.goal).length < 10) continue;
+      const s = sim(text, q.goal);
+      if (s > bs) { bs = s; best = q; }
+    }
+    return bs >= 0.8 ? best : null;
+  }
   function readBag(lines) {
     const out = {};
-    const ls = (lines || []).map(l => (typeof l === 'string' ? l : l.text || '')).filter(Boolean);
-    ls.forEach((line, i) => {
-      const q = find(line, 0.8);
-      if (!q || out[q.t]) return;
+    const all = (lines || []).map(l => (typeof l === 'string' ? l : l.text || '')).filter(Boolean);
+    const ls = bagBlock(all);
+    const named = ls.map(l => find(l, 0.8));
+    const add = (q, i, line) => {
+      if (out[q.t]) return;
       const r = { t: q.t, done: [], line };
-      // 名稱底下幾行：階段的字＋打勾（✔✓☑ 或「完成」）
-      for (const nx of ls.slice(i + 1, i + 8)) {
-        if (find(nx, 0.8)) break;
+      // 名稱底下幾行（到下一個委託為止）：階段的字＋打勾（✔✓☑ 或「完成」）；「目標完成」＝這個委託做完了、只差交付
+      const below = [];
+      for (let j = i + 1; j < Math.min(ls.length, i + 9); j++) { if (named[j] && named[j] !== q) break; below.push(ls[j]); }
+      for (const nx of below) {
+        if (/投票放棄|放棄/.test(nx) || GENERIC_GOAL.test(nx)) continue;   // 「按下列階段目標完成」本身就有「目標完成」四個字
         for (const st of q.stages) {
-          if (contains(nx, String(st.text).split(/[（(；;]/)[0].slice(0, 14)) >= 0.7 && /[✔✓☑√]|已完成|完成/.test(nx)) r.done.push(st.i);
+          if (contains(nx, String(st.text).split(/[（(；;]/)[0].slice(0, 14)) >= 0.7 && /[✔✓☑√]|已完成|完成/.test(nx) && !r.done.includes(st.i)) r.done.push(st.i);
         }
+        if (/目標完成|目标完成|可以交付|回去交付/.test(nx)) r.done = q.stages.map(st => st.i);
       }
       out[q.t] = r;
+    };
+    ls.forEach((line, i) => { if (named[i]) add(named[i], i, line); });
+    // 名稱整行讀壞、也沒有「投票放棄」那行可以認：用目標說明（單行或連著兩行）認
+    ls.forEach((line, i) => {
+      if (named[i] || /投票放棄/.test(line)) return;
+      const q = findByGoal(line) || (i + 1 < ls.length && !named[i + 1] ? findByGoal(line + ls[i + 1]) : null);
+      if (q && !out[q.t]) add(q, Math.max(-1, i - 1), line);
     });
     return Object.values(out);
   }
