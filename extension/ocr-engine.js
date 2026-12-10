@@ -18,7 +18,8 @@
     if (lowMem() !== before) { dropTess(); dropPaddle(); }   // 下次用的時候照新的數量重開
   }
   // 錯誤是不是「記憶體不夠」：wasm 的 OOM／Aborted、陣列配置失敗、worker 被瀏覽器砍掉
-  const isOom = e => /memory|allocation|OOM|Aborted\(|out of bounds|Array buffer|worker.*(terminated|crash)|無法執行/i.test(String((e && (e.message || e.name)) || e));
+  // OOM 要分大小寫、整個字：不分大小寫的話，錯誤訊息裡的遊戲網址「hulin-back*rooms*-rpg」會被當成 OOM
+  const isOom = e => { const s = String((e && (e.message || e.name)) || e); return /memory|allocation|Aborted\(|out of bounds|Array buffer|worker.*(terminated|crash)|無法執行/i.test(s) || /\bOOM\b/.test(s); };
   function noteOom(e, where) {
     if (oomHit) return false;
     oomHit = true;
@@ -135,7 +136,7 @@
           URL.revokeObjectURL(url);
           return {
             rec: img => call({ type: 'rec', data: img.data, width: img.width, height: img.height }, [img.data.buffer], REC_TIMEOUT),
-            kill: () => { failAll(new Error('PaddleOCR 已關閉')); w.terminate(); },
+            kill: () => { failAll(Object.assign(new Error('PaddleOCR 已關閉'), { closed: true })); w.terminate(); },
           };
         };
         // 先試顯示卡版（快約 10 倍）；不能用就記下原因、改用 CPU 版
@@ -197,8 +198,8 @@
         return pool.length;
       } catch (e) {
         aborted = true;
-        // 途中換過引擎（舊 worker 被關掉）不算 PaddleOCR 壞掉，這批直接交給 Tesseract
-        if (g === gen) {
+        // 途中換過引擎、或 worker 被關掉（例如切換省記憶體模式）不算 PaddleOCR 壞掉，這批直接交給 Tesseract
+        if (g === gen && !(e && e.closed)) {
           // 顯示卡版出錯（例如顯示卡被重置）：下次改用 CPU 版的 PaddleOCR，不用整個退回 Tesseract
           // 這一批先給 Tesseract 讀，但不寫進快取（下一次就會用 PaddleOCR CPU 版重讀）
           if (paddleGpu) { gpuErr = String((e && e.message) || e); noCache = true; console.warn('[後室小幫手] PaddleOCR 顯示卡版辨識失敗，改用 CPU：', e); dropPaddle(); }
